@@ -48,7 +48,7 @@
   "old": ".pitem.active{background:#ffffff1f}\n.pcover{width:44px;height:44px;border-radius:4px;flex:none;display:grid;place-items:center;font-weight:var(--font-weight-heavy);font-size:18px;position:relative;cursor:pointer}\n"
  },
  {
-  "new": ".pitem:hover .pcover{box-shadow:inset 0 0 0 999px #0007}\n.pcoverPlay{position:absolute;inset:0;z-index:1;display:grid;place-items:center;color:var(--text);opacity:0;transition:opacity .15s}\n",
+  "new": ".pcoverPlay{position:absolute;inset:0;z-index:1;display:grid;place-items:center;color:var(--text);background:#0007;opacity:0;transition:opacity .15s}\n",
   "old": ".pitem:hover .pcover{box-shadow:inset 0 0 0 999px #0007}\n.pcoverPlay{position:absolute;inset:0;z-index:1;display:grid;place-items:center;color:#fff;opacity:0;transition:opacity .12s}\n"
  },
  {

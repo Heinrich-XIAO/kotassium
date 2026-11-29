@@ -189,7 +189,12 @@ class ReactParityTests(unittest.TestCase):
         # 44 at the top-right. An inset shadow is rounded by the box it fills,
         # so the corners now measure 59 and 48 like their neighbours.
         css = read("web/index.html")
-        self.assertIn(".pitem:hover .pcover{box-shadow:inset 0 0 0 999px #0007}", css)
+        # The veil is .pcoverPlay's own background: overflow:hidden clips it to
+        # the padding box's rounded corners, and as a child at z-index 1 it
+        # covers the cover's initial letter too (an inset shadow paints
+        # beneath children, so the letter stayed bright on hover).
+        self.assertIn("color:var(--text);background:#0007;opacity:0;", css)
+        self.assertNotIn(".pitem:hover .pcover{box-shadow", css)
         self.assertNotIn(".pcover:after", css)
 
     def test_cover_frames_have_even_borders_and_clip_square_artwork(self):
