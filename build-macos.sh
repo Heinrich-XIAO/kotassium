@@ -26,7 +26,7 @@ phase "venv and the page bundle"
 
 # The venv is cached in CI, so only pay for pip when it is actually missing
 # something (a new dependency, or a cold cache).
-if ! desktop-venv/bin/python -c 'import py2app, PIL' 2>/dev/null; then
+if ! desktop-venv/bin/python -c 'import py2app, PIL, truststore' 2>/dev/null; then
     desktop-venv/bin/python -m pip install --quiet -r requirements-macos-build.txt
 fi
 ./desktop-venv/bin/python tools/normalize-icons.py

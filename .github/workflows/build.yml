@@ -105,7 +105,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: dist/Kotassium.app
-          key: app-macos-${{ runner.arch }}-py312-v1-${{ hashFiles('setup-macos.py', 'requirements-macos-build.txt', 'setup.sh') }}
+          key: app-macos-${{ runner.arch }}-py312-v2-${{ hashFiles('setup-macos.py', 'requirements-macos-build.txt', 'setup.sh') }}
 
       - name: Build the app bundle
         env:
@@ -143,6 +143,7 @@ jobs:
           "$APP" --selftest | tee selftest.txt
           grep -q "RESULT  ok" selftest.txt
           grep -q "Resources/bin/yt-dlp" selftest.txt
+          grep -q "tls     truststore" selftest.txt
           if [ -n "$KOTASSIUM_REUSE_BUNDLE" ]; then
             # The reused bundle still holds the modules py2app compiled in. It
             # only counts as reused if this build's copies shadowed them, and
@@ -168,7 +169,7 @@ jobs:
         if: ${{ steps.bundle.outputs.cache-hit != 'true' }}
         with:
           path: dist/Kotassium.app
-          key: app-macos-${{ runner.arch }}-py312-v1-${{ hashFiles('setup-macos.py', 'requirements-macos-build.txt', 'setup.sh') }}
+          key: app-macos-${{ runner.arch }}-py312-v2-${{ hashFiles('setup-macos.py', 'requirements-macos-build.txt', 'setup.sh') }}
 
       - name: Make the PKG
         env:

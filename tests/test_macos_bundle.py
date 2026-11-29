@@ -193,8 +193,9 @@ class BuildWiringTests(unittest.TestCase):
     def test_ci_restores_the_bundle_and_publishes_without_a_third_runner(self):
         workflow = read(".github/workflows/build.yml")
         self.assertIn("actions/cache/restore@v4", workflow)
-        self.assertIn("key: app-macos-${{ runner.arch }}-py312-v1-", workflow)
+        self.assertIn("key: app-macos-${{ runner.arch }}-py312-v2-", workflow)
         self.assertIn("KOTASSIUM_REUSE_BUNDLE: ${{ steps.bundle.outputs.cache-hit == 'true' && '1' || '' }}", workflow)
+        self.assertIn('grep -q "tls     truststore" selftest.txt', workflow)
         # Publishing from the build job still waits for preflight's verdict.
         step = workflow.split("- name: Publish the PKG", 1)[1].split("      - uses:", 1)[0]
         self.assertLess(step.index("tools/await-preflight.sh"),

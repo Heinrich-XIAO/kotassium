@@ -1,3 +1,4 @@
 py2app
 Pillow
 pywebview>=5.4
+truststore

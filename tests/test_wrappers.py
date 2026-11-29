@@ -300,11 +300,13 @@ class WrapperTests(unittest.TestCase):
     def test_macos_bundle_uses_pywebview_py2app_compatible_configuration(self):
         requirements = read("requirements-macos-build.txt")
         self.assertIn("pywebview>=5.4", requirements)
+        self.assertIn("truststore", requirements)
         setup = read("setup-macos.py")
         self.assertNotIn('"zipfile": False', setup)
-        self.assertIn('"packages": ["webview"]', setup)
+        self.assertIn('"packages": ["webview", "truststore"]', setup)
         bootstrap = read("setup.sh")
         self.assertIn("pywebview>=5.4", bootstrap)
+        self.assertIn("truststore", bootstrap)
 
     def test_release_builds_publish_each_platform_as_soon_as_it_finishes(self):
         auto = read(".github/workflows/auto-release.yml")

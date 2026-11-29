@@ -143,6 +143,10 @@ def selftest():
             print("webkit  MISSING (%s)" % e)
     print("yt-dlp  %s" % (serve_web.YTDLP or "MISSING"))
     print("ffmpeg  %s" % (serve_web.FFMPEG or "MISSING"))
+    tls = updater.configure_tls()
+    print("tls     %s" % tls)
+    if IS_MAC and getattr(sys, "frozen", False) and tls == "missing":
+        ok = False
     print("update  %s" % ("supported (%s, can install: %s)" % (
         updater.current_version(), updater.can_install())
         if updater.SUPPORTED else "unavailable (not a macOS app bundle)"))
@@ -177,6 +181,10 @@ def run(host, port, dev=False, no_window=False, notify_tracks=True, remote=None)
             return 0
         print("Another Kotassium instance holds %s" % LOCK_FILE)
         return 1
+
+    # Configure native TLS trust before any outbound HTTPS request (updater,
+    # remote server health check, or local server search/download lanes).
+    updater.configure_tls()
 
     # The app bundle updates itself from GitHub Releases; a source checkout or
     # the Linux build reports unsupported and the UI hides it.

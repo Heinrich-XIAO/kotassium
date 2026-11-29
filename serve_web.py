@@ -1843,11 +1843,13 @@ def serve_local(port=PORT):
     global _local_server
     with _local_lock:
         if _local_server is None:
+            updater.configure_tls()
             _local_server = make_server("127.0.0.1", port)
             threading.Thread(target=_local_server.serve_forever, daemon=True).start()
         return _local_server.server_address[1]
 
 def main(argv=None):
+    updater.configure_tls()
     ap = argparse.ArgumentParser(description="Kotassium local server")
     ap.add_argument("--host", default="0.0.0.0", help="bind address (default 0.0.0.0)")
     ap.add_argument("--port", type=int, default=PORT)

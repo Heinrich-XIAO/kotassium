@@ -650,5 +650,57 @@ class SilentInstallTests(unittest.TestCase):
             updater.app_path, updater.os.access = real_app, real_access
 
 
+class TlsConfigTests(unittest.TestCase):
+    def setUp(self):
+        self._saved = (updater._tls_configured, updater._tls_mode)
+        self._saved_env = {k: os.environ.get(k) for k in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+        updater._tls_configured = False
+        updater._tls_mode = None
+        for k in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        updater._tls_configured, updater._tls_mode = self._saved
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_respects_explicit_ssl_cert_env(self):
+        os.environ["SSL_CERT_FILE"] = "/tmp/custom.pem"
+        self.assertEqual(updater.configure_tls(), "env")
+
+    def test_prefers_truststore_and_runs_once(self):
+        from unittest import mock
+        fake = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {"truststore": fake}):
+            self.assertEqual(updater.configure_tls(), "truststore")
+            self.assertEqual(updater.configure_tls(), "truststore")
+        fake.inject_into_ssl.assert_called_once_with()
+
+    def test_falls_back_to_cafile_when_openssl_has_no_default_paths(self):
+        import ssl
+        from unittest import mock
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            ca = tf.name
+        self.addCleanup(os.unlink, ca)
+        empty = ssl.DefaultVerifyPaths(None, None, "SSL_CERT_FILE", "/missing", "SSL_CERT_DIR", "/missing")
+        with mock.patch.dict(sys.modules, {"truststore": None}), \
+             mock.patch.object(ssl, "get_default_verify_paths", return_value=empty), \
+             mock.patch.object(updater, "_fallback_ca_files", return_value=[ca]):
+            self.assertEqual(updater.configure_tls(), "cafile")
+        self.assertEqual(os.environ.get("SSL_CERT_FILE"), ca)
+
+    def test_reports_missing_when_no_trust_store_or_cafile_exists(self):
+        import ssl
+        from unittest import mock
+        empty = ssl.DefaultVerifyPaths(None, None, "SSL_CERT_FILE", "/missing", "SSL_CERT_DIR", "/missing")
+        with mock.patch.dict(sys.modules, {"truststore": None}), \
+             mock.patch.object(ssl, "get_default_verify_paths", return_value=empty), \
+             mock.patch.object(updater, "_fallback_ca_files", return_value=["/nonexistent/ca.pem"]):
+            self.assertEqual(updater.configure_tls(), "missing")
+
+
 if __name__ == "__main__":
     unittest.main()

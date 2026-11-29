@@ -113,9 +113,69 @@ def newer(latest, current):
     return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
 
 
+# ---------------------------------------------------------------- TLS
+
+_tls_configured = False
+_tls_mode = None
+
+
+def _fallback_ca_files():
+    paths = []
+    try:
+        import certifi
+        paths.append(certifi.where())
+    except Exception:
+        pass
+    paths.append("/etc/ssl/cert.pem")
+    return paths
+
+
+def configure_tls():
+    """Ensure HTTPS verification works in frozen macOS bundles and with
+    Keychain-trusted CAs (such as local or corporate HTTPS proxies).
+
+    py2app bundles python.org's Python 3.12 whose OpenSSL looks for
+    /Library/Frameworks/Python.framework/.../etc/openssl/cert.pem, which does
+    not exist on users' Macs, so every urllib HTTPS request fails with
+    SSL: CERTIFICATE_VERIFY_FAILED. Static CA files also miss CAs trusted in
+    the macOS Keychain. Delegating to truststore uses Security.framework
+    directly and fixes both. Respects an explicit SSL_CERT_FILE/SSL_CERT_DIR.
+    """
+    global _tls_configured, _tls_mode
+    if _tls_configured:
+        return _tls_mode
+    _tls_configured = True
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        _tls_mode = "env"
+        return _tls_mode
+    try:
+        import truststore
+        truststore.inject_into_ssl()
+        _tls_mode = "truststore"
+        return _tls_mode
+    except Exception:
+        pass
+    try:
+        import ssl
+        paths = ssl.get_default_verify_paths()
+        if paths.cafile or paths.capath:
+            _tls_mode = "system"
+            return _tls_mode
+    except Exception:
+        pass
+    for candidate in _fallback_ca_files():
+        if candidate and os.path.isfile(candidate):
+            os.environ["SSL_CERT_FILE"] = candidate
+            _tls_mode = "cafile"
+            return _tls_mode
+    _tls_mode = "missing"
+    return _tls_mode
+
+
 # ---------------------------------------------------------------- GitHub
 
 def _get(url, timeout=15):
+    configure_tls()
     req = urllib.request.Request(url, headers={"User-Agent": UA,
                                                "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -218,6 +278,7 @@ def prune_cache(keep=None):
 
 def download(asset, sums_asset=None, progress=None):
     """Download an asset to the cache dir, verify it, return its path."""
+    configure_tls()
     prune_cache()
     name = asset["name"]
     dest = os.path.join(cache_dir(), name)
