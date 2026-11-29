@@ -130,22 +130,35 @@ def _fallback_ca_files():
     return paths
 
 
+def _is_py2app_ssl_env():
+    """True when SSL_CERT_FILE/SSL_CERT_DIR are py2app's own __boot__.py
+    defaults (Contents/Resources/openssl.ca/...) rather than a user override."""
+    res = os.environ.get("RESOURCEPATH")
+    if not res:
+        return False
+    ca_dir = os.path.join(res, "openssl.ca")
+    cert_file = os.environ.get("SSL_CERT_FILE") or ""
+    cert_dir = os.environ.get("SSL_CERT_DIR") or ""
+    return (not cert_file or cert_file.startswith(ca_dir)) and (
+        not cert_dir or cert_dir.startswith(ca_dir)
+    )
+
+
 def configure_tls():
     """Ensure HTTPS verification works in frozen macOS bundles and with
     Keychain-trusted CAs (such as local or corporate HTTPS proxies).
 
-    py2app bundles python.org's Python 3.12 whose OpenSSL looks for
-    /Library/Frameworks/Python.framework/.../etc/openssl/cert.pem, which does
-    not exist on users' Macs, so every urllib HTTPS request fails with
-    SSL: CERTIFICATE_VERIFY_FAILED. Static CA files also miss CAs trusted in
-    the macOS Keychain. Delegating to truststore uses Security.framework
-    directly and fixes both. Respects an explicit SSL_CERT_FILE/SSL_CERT_DIR.
+    py2app's __boot__.py points SSL_CERT_FILE at its bundled static
+    openssl.ca/cert.pem (or OpenSSL looks for a missing framework cert.pem),
+    which misses CAs trusted in the macOS Keychain. Delegating to truststore
+    uses Security.framework directly and fixes both. Respects an explicit
+    user-set SSL_CERT_FILE/SSL_CERT_DIR.
     """
     global _tls_configured, _tls_mode
     if _tls_configured:
         return _tls_mode
     _tls_configured = True
-    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+    if (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")) and not _is_py2app_ssl_env():
         _tls_mode = "env"
         return _tls_mode
     try:

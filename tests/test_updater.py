@@ -653,10 +653,10 @@ class SilentInstallTests(unittest.TestCase):
 class TlsConfigTests(unittest.TestCase):
     def setUp(self):
         self._saved = (updater._tls_configured, updater._tls_mode)
-        self._saved_env = {k: os.environ.get(k) for k in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+        self._saved_env = {k: os.environ.get(k) for k in ("SSL_CERT_FILE", "SSL_CERT_DIR", "RESOURCEPATH")}
         updater._tls_configured = False
         updater._tls_mode = None
-        for k in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        for k in ("SSL_CERT_FILE", "SSL_CERT_DIR", "RESOURCEPATH"):
             os.environ.pop(k, None)
 
     def tearDown(self):
@@ -670,6 +670,16 @@ class TlsConfigTests(unittest.TestCase):
     def test_respects_explicit_ssl_cert_env(self):
         os.environ["SSL_CERT_FILE"] = "/tmp/custom.pem"
         self.assertEqual(updater.configure_tls(), "env")
+
+    def test_overrides_py2app_bundled_openssl_env_with_truststore(self):
+        from unittest import mock
+        os.environ["RESOURCEPATH"] = "/Applications/Kotassium.app/Contents/Resources"
+        os.environ["SSL_CERT_FILE"] = "/Applications/Kotassium.app/Contents/Resources/openssl.ca/cert.pem"
+        os.environ["SSL_CERT_DIR"] = "/Applications/Kotassium.app/Contents/Resources/openssl.ca/no-such-file"
+        fake = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {"truststore": fake}):
+            self.assertEqual(updater.configure_tls(), "truststore")
+        fake.inject_into_ssl.assert_called_once_with()
 
     def test_prefers_truststore_and_runs_once(self):
         from unittest import mock
