@@ -368,6 +368,19 @@ class ReactParityTests(unittest.TestCase):
         self.assertNotIn('asInteractive((async', self.app)
         self.assertIn('asInteractive(async () => {', self.app)
 
+    def test_window_list_positions_rows_without_resizing_spacers(self):
+        # Resizing a top spacer while unmounting a flow sibling above the
+        # viewport triggers a +/-56px scroll jump on every row boundary in
+        # WKWebView. Keep a fixed-height host with overflowAnchor disabled and
+        # position each rendered row at its own fixed y, and pass activeIndex
+        # so the playing track stays highlighted in long playlists.
+        self.assertNotIn("height: start * ROW_H", self.app)
+        self.assertNotIn("height: (count - end) * ROW_H", self.app)
+        self.assertIn("position: 'relative', height: count * ROW_H, overflowAnchor: 'none'", self.app)
+        self.assertIn("position: 'absolute', top: idx * ROW_H, left: 0, right: 0", self.app)
+        self.assertIn("trackRow(playlist, 'playlist', i, activeIndex)", self.app)
+        self.assertIn("trackRow(results, 'search', i, activeIndex)", self.app)
+
 
 if __name__ == "__main__":
     unittest.main()

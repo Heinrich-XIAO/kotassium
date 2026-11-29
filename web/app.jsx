@@ -256,8 +256,11 @@ function SeekBar({ audioRef, duration, handlers, full, decor }) {
 // playlist otherwise builds thousands of nodes - and one cover layer each -
 // in a single render, which is what let the web content process's heap grow
 // to hundreds of megabytes. Both .row and .srow are height:56px.
+// Each row is positioned at its fixed y inside a fixed-height host instead of
+// resizing a top spacer while unmounting a flow sibling: in WKWebView that
+// spacer+removal pair triggers a +/-56px scroll jump on every row boundary.
 const ROW_H = 56;
-const WINDOW_ROWS = 80; // below this, render everything: no listener, no spacers
+const WINDOW_ROWS = 80; // below this, render everything: no listener, no windowing
 function WindowList({ count, renderRow }) {
   const OVERSCAN = 10;
   const hostRef = useRef(null);
@@ -289,10 +292,13 @@ function WindowList({ count, renderRow }) {
   }, [count]);
   const start = Math.min(range.start, count);
   const end = Math.min(range.end, count);
-  return <div ref={hostRef}>
-    {start > 0 && <div style={{ height: start * ROW_H }} />}
-    {Array.from({ length: Math.max(0, end - start) }, (_, k) => renderRow(start + k))}
-    {end < count && <div style={{ height: (count - end) * ROW_H }} />}
+  return <div ref={hostRef} style={{ position: 'relative', height: count * ROW_H, overflowAnchor: 'none' }}>
+    {Array.from({ length: Math.max(0, end - start) }, (_, k) => {
+      const idx = start + k;
+      return <div key={idx} style={{ position: 'absolute', top: idx * ROW_H, left: 0, right: 0 }}>
+        {renderRow(idx)}
+      </div>;
+    })}
   </div>;
 }
 
@@ -1444,8 +1450,14 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
   const trackRows = (tracks, mode) => { const activeIndex = activeRow(tracks, mode); return tracks.map((_, i) => trackRow(tracks, mode, i, activeIndex)); };
 
   const renderMain = () => {
-    if (view.type === 'playlist')    return <><div id="plhead" style={{ background: `linear-gradient(180deg,hsl(${hue(view.name)},65%,30%),hsl(${(hue(view.name) + 40) % 360},60%,22%) 60%,#12121200)` }}><div id="plx" style={{ background: coverBackground(linkCover(links.find((l) => l.name === view.name)), view.name) }}>{coverInitial(view.name, linkCover(links.find((l) => l.name === view.name)))}</div><div className="plinfo"><h1>{view.name}</h1><p>{playlist.length} song{playlist.length === 1 ? '' : 's'}</p></div></div><div id="plactions" className={plStuck ? 'stuck' : ''}><button id="bigplay" onClick={(!!currentTrack && playingPlaylist === view.name) ? togglePlay : playList} data-tooltip={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'} aria-label={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'}><PillFace icon={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'pause' : 'play'} label={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'} labels={['Play', 'Pause']}/></button><b className="plstick">{view.name}</b>{shuffleButton('shuf2', 20)}<button id="rb2" className={`aicon ${repeat ? 'on' : ''}`} aria-pressed={repeat !== 0} onClick={toggleRepeat} data-tooltip="Repeat" aria-label="Repeat"><Icon name="repeat" size={20}/></button></div><div id="tbl" className={playlist.some((t) => t.album) ? '' : 'no-album'}><div className="tr-head"><span>#</span><span>Title</span><span>Album</span><span className="tdur" aria-label="Duration"><Icon name="clock" size={16}/></span></div>{playlist.length > WINDOW_ROWS ? <WindowList count={playlist.length} renderRow={(i) => trackRow(playlist, 'playlist', i)} /> : trackRows(playlist, 'playlist')}</div></>;
-    if (view.type === 'search') return <div id="search-results">{searching ? <div id="homeView"><h2>Searching “{view.query}”…</h2></div> : <><div id="homeView"><h2>Results for “{view.query}”</h2></div><div id="tbl" style={{ paddingTop: 0 }}>{results.length ? <><div className="tr-head"><span></span><span>Title</span><span>Source</span><span></span></div>{results.length > WINDOW_ROWS ? <WindowList count={results.length} renderRow={(i) => trackRow(results, 'search', i)} /> : trackRows(results, 'search')}</> : <div id="empty">No results from any source.</div>}</div></>}</div>;
+    if (view.type === 'playlist') {
+      const activeIndex = activeRow(playlist, 'playlist');
+      return <><div id="plhead" style={{ background: `linear-gradient(180deg,hsl(${hue(view.name)},65%,30%),hsl(${(hue(view.name) + 40) % 360},60%,22%) 60%,#12121200)` }}><div id="plx" style={{ background: coverBackground(linkCover(links.find((l) => l.name === view.name)), view.name) }}>{coverInitial(view.name, linkCover(links.find((l) => l.name === view.name)))}</div><div className="plinfo"><h1>{view.name}</h1><p>{playlist.length} song{playlist.length === 1 ? '' : 's'}</p></div></div><div id="plactions" className={plStuck ? 'stuck' : ''}><button id="bigplay" onClick={(!!currentTrack && playingPlaylist === view.name) ? togglePlay : playList} data-tooltip={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'} aria-label={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'}><PillFace icon={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'pause' : 'play'} label={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'} labels={['Play', 'Pause']}/></button><b className="plstick">{view.name}</b>{shuffleButton('shuf2', 20)}<button id="rb2" className={`aicon ${repeat ? 'on' : ''}`} aria-pressed={repeat !== 0} onClick={toggleRepeat} data-tooltip="Repeat" aria-label="Repeat"><Icon name="repeat" size={20}/></button></div><div id="tbl" className={playlist.some((t) => t.album) ? '' : 'no-album'}><div className="tr-head"><span>#</span><span>Title</span><span>Album</span><span className="tdur" aria-label="Duration"><Icon name="clock" size={16}/></span></div>{playlist.length > WINDOW_ROWS ? <WindowList count={playlist.length} renderRow={(i) => trackRow(playlist, 'playlist', i, activeIndex)} /> : trackRows(playlist, 'playlist')}</div></>;
+    }
+    if (view.type === 'search') {
+      const activeIndex = activeRow(results, 'search');
+      return <div id="search-results">{searching ? <div id="homeView"><h2>Searching “{view.query}”…</h2></div> : <><div id="homeView"><h2>Results for “{view.query}”</h2></div><div id="tbl" style={{ paddingTop: 0 }}>{results.length ? <><div className="tr-head"><span></span><span>Title</span><span>Source</span><span></span></div>{results.length > WINDOW_ROWS ? <WindowList count={results.length} renderRow={(i) => trackRow(results, 'search', i, activeIndex)} /> : trackRows(results, 'search')}</> : <div id="empty">No results from any source.</div>}</div></>}</div>;
+    }
     const featured = links.length ? Math.max(0, links.findIndex((l) => l.name === (playingPlaylist || lastPlaylist))) : -1;
     const feature = featured < 0 ? null : (() => {
       const p = links[featured];
