@@ -140,7 +140,7 @@ jobs:
         run: |
           APP=dist/Kotassium.app/Contents/MacOS/Kotassium
           codesign --verify --deep --strict dist/Kotassium.app
-          "$APP" --selftest | tee selftest.txt
+          env -u SSL_CERT_FILE -u SSL_CERT_DIR "$APP" --selftest | tee selftest.txt
           grep -q "RESULT  ok" selftest.txt
           grep -q "Resources/bin/yt-dlp" selftest.txt
           grep -q "tls     truststore" selftest.txt
