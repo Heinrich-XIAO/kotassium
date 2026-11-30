@@ -76,6 +76,7 @@ function Icon({ name, size = 20, children }) {
     // silhouette is the one being compared.
     add: <path d="M12 5v14M5 12h14" />,
     check: <path d="M20 6.35 9 17.35l-5-5" />,
+    alert: <><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></>,
     // the triangle needs its ink 0.75 right of centre: a box-centred play
     // glyph reads pulled towards its base, which is exactly what the old
     // -1.145 nudge made worse.
@@ -1163,8 +1164,11 @@ function App() {
       const ix = updated.findIndex((p) => p.url === url || p.name === j.name);
       if (ix >= 0) await loadPlaylist(ix, false, updated);
     } catch (error) { toast(`could not open: ${error.message || 'network error'}`); }
-    finally { clearInterval(resolving); setBusy(false); }
-  }, [bgDownload, linkValue, loadLinks, loadPlaylist, startBackgroundDownload, toast]);
+    finally {
+      toastItemsRef.current.filter((item) => item.message.startsWith('resolving')).forEach((item) => dismissToast(item.id));
+      clearInterval(resolving); setBusy(false);
+    }
+  }, [bgDownload, dismissToast, linkValue, loadLinks, loadPlaylist, startBackgroundDownload, toast]);
 
   const goHome = useCallback(() => { setQuery(''); setView({ type: 'home' }); }, []);
   useEffect(() => {
@@ -1534,7 +1538,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
         <button className="toast-close" type="button" aria-label="Dismiss up next notification" onClick={() => { upNextGone.current = true; setUpNext(false); setUpNextDismissed(true); }}><Icon name="close" size={16}/></button>
       </div>}
       {toastItems.map((item) => <div key={item.id} className={`toast-card toast-${item.variant}`} role={item.variant === 'error' ? 'alert' : 'status'}>
-        <span className="toast-icon" aria-hidden="true">{item.variant === 'success' ? '✓' : item.variant === 'error' ? '!' : '•'}</span>
+        {item.variant !== 'default' && <span className="toast-icon" aria-hidden="true"><Icon name={item.variant === 'success' ? 'check' : 'alert'} size={16}/></span>}
         <p className="toast-message">{item.message}</p>
         <button className="toast-close" type="button" aria-label="Dismiss notification" onClick={() => dismissToast(item.id)}><Icon name="close" size={16}/></button>
       </div>)}
