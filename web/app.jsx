@@ -1124,6 +1124,57 @@ function App() {
     return () => clearInterval(timer);
   }, [currentTrack, duration, paused, notifyTrackChanges]);
   useEffect(() => {
+    if (paused || !currentTrack) return undefined;
+    const audio = audioRef.current;
+    if (!audio) return undefined;
+    let lastTime = audio.currentTime || 0;
+    let stalledTicks = 0;
+    let softRetries = 0;
+    const timer = setInterval(() => {
+      if (audio.paused || audio.ended || !audio.src) {
+        stalledTicks = 0;
+        lastTime = audio.currentTime || 0;
+        return;
+      }
+      const now = audio.currentTime || 0;
+      if (Math.abs(now - lastTime) > 0.05) {
+        stalledTicks = 0;
+        softRetries = 0;
+        lastTime = now;
+        return;
+      }
+      stalledTicks += 1;
+      if (stalledTicks < 2) return;
+      stalledTicks = 0;
+      if (softRetries < 1) {
+        softRetries += 1;
+        const pos = now;
+        const src = audio.currentSrc || audio.src;
+        const resume = () => {
+          audio.removeEventListener('loadedmetadata', resume);
+          if (pos > 0 && Number.isFinite(audio.duration)) {
+            try { audio.currentTime = Math.min(pos, Math.max(0, audio.duration - 0.5)); } catch {}
+          }
+          audio.play().catch(() => {});
+        };
+        audio.addEventListener('loadedmetadata', resume);
+        audio.src = src;
+        audio.load();
+        return;
+      }
+      const isDesktop = /[?&]desktop=1/.test(location.search);
+      const lastReload = Number(sessionStorage.getItem('kot_stall_reload') || 0);
+      if (isDesktop && Date.now() - lastReload > 30000) {
+        try { sessionStorage.setItem('kot_stall_reload', String(Date.now())); } catch {}
+        location.reload();
+        return;
+      }
+      audio.pause();
+      toast('Playback stalled — try reloading');
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [paused, currentTrack, toast]);
+  useEffect(() => {
     if (!('mediaSession' in navigator)) return;
     try {
       navigator.mediaSession.setActionHandler('play', () => { if (audioRef.current) audioRef.current.play().catch(() => {}); }); navigator.mediaSession.setActionHandler('pause', () => audioRef.current?.pause());

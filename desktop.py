@@ -261,6 +261,44 @@ def relax_autoplay():
     return False
 
 
+def install_macos_recovery(w, url):
+    """macOS: after sleep/wake, WKWebView's WebContent/GPU subprocesses can
+    die or wedge, leaving audio frozen at 0:00. Probe the page on wake and
+    reload the window if it is no longer responsive."""
+    if not IS_MAC:
+        return None
+    try:
+        from AppKit import NSWorkspace, NSWorkspaceDidWakeNotification
+        from Foundation import NSObject
+    except Exception:
+        return None
+
+    class _WakeObserver(NSObject):
+        def onWake_(self, _note):
+            def check():
+                time.sleep(2.0)
+                try:
+                    ok = w.evaluate_js("1")
+                except Exception:
+                    ok = None
+                if ok != 1:
+                    try:
+                        w.load_url(url)
+                    except Exception:
+                        pass
+            threading.Thread(target=check, daemon=True).start()
+
+    try:
+        obs = _WakeObserver.alloc().init()
+        nc = NSWorkspace.sharedWorkspace().notificationCenter()
+        nc.addObserver_selector_name_object_(
+            obs, "onWake:", NSWorkspaceDidWakeNotification, None
+        )
+        return obs
+    except Exception:
+        return None
+
+
 def start_nowplaying_watch(port, mpris, notify_tracks):
     """Poll the page's now-playing report; drive MPRIS and notifications."""
     url = "http://127.0.0.1:%d/api/nowplaying" % port
@@ -365,8 +403,12 @@ def show_window(port=None, dev=False, notify_tracks=True, on_start=None, url=Non
 
         start_nowplaying_watch(port, mpris, notify_tracks)
 
+    wake_observer = [None]
+
     def on_loaded():
         relax_autoplay()
+        if wake_observer[0] is None:
+            wake_observer[0] = install_macos_recovery(w, url)
         if missing:
             try:
                 w.evaluate_js("toast(%s)" % json.dumps("missing: " + ", ".join(missing)))
