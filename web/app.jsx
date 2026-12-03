@@ -240,6 +240,96 @@ const toggleRow = (event) => {
   if (!event.target.closest('button,input,a')) event.currentTarget.querySelector('.setting-switch')?.click();
 };
 
+const agoText = (ms, now) => {
+  const s = Math.max(0, Math.round((now - ms) / 1000));
+  if (s < 10) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min ago`;
+  return `${Math.floor(m / 60)} h ago`;
+};
+
+const stopRowClick = (event) => event.stopPropagation();
+
+function SyncSettings({ status, setStatus, toast }) {
+  const [addr, setAddr] = useState('');
+  const [code, setCode] = useState('');
+  const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState('');
+  const hub = status?.hub;
+  const peer = status?.peer;
+  const now = Date.now();
+
+  const call = (path, body) => postJSON(path, body).then((st) => {
+    if (st?.hub) setStatus(st);
+    else toast(st?.error || 'sync failed');
+  }, () => toast('sync request failed'));
+
+  const connect = async (event) => {
+    event.preventDefault();
+    if (connecting || !addr.trim() || !code.trim()) return;
+    setConnecting(true);
+    setConnectError('');
+    try {
+      const st = await postJSON('/api/sync/peer', { addr: addr.trim(), code: code.trim() });
+      if (st?.error) setConnectError(st.error);
+      else { setStatus(st); setAddr(''); setCode(''); }
+    } catch {
+      setConnectError('could not reach this device');
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  return <section className="settings-group">
+    <h3 className="settings-label">Sync</h3>
+    <div className="settings-card">
+      <div className="setting-row" onClick={toggleRow}>
+        <div className="setting-copy">
+          <b>Share this device</b>
+          {!hub?.on && <small>Let your other devices sync playlists with this one</small>}
+          {hub?.on && <div className="sync-details" onClick={stopRowClick}>
+            {hub.addrs?.length ? hub.addrs.map((a) => <div key={a}><span className="sync-k">Address</span><code className="sync-text">{`${a}:${hub.port}`}</code></div>) : <small>No network address found</small>}
+            <div><span className="sync-k">Code</span><code className="sync-text">{hub.code}</code></div>
+            <button type="button" className="setting-act" onClick={() => call('/api/sync/hub', { on: true, new_code: true })}>New code</button>
+          </div>}
+          {hub?.last_peer && <small>Last synced with {hub.last_peer.name} {agoText(hub.last_peer.at, now)}</small>}
+          {hub?.error && <small className="sync-error">{hub.error}</small>}
+        </div>
+        <button className={`setting-switch ${hub?.on ? 'enabled' : ''}`} role="switch" aria-checked={!!hub?.on} aria-label="Share this device" disabled={!hub} onClick={() => call('/api/sync/hub', { on: !hub?.on })}><i/></button>
+      </div>
+      {peer ? <div className="setting-row sync-row">
+        <div className="setting-copy">
+          <b>Sync with another device</b>
+          <small>{peer.ok_at ? `Synced with ${peer.name || peer.addr} · ${agoText(peer.ok_at, now)}` : peer.busy ? 'Syncing...' : 'Not synced yet'}</small>
+          {peer.error && <small className="sync-error">{peer.error}</small>}
+        </div>
+        <div className="sync-actions">
+          <button type="button" className="setting-act" disabled={peer.busy} onClick={() => call('/api/sync/now', {})}>Sync now</button>
+          <button type="button" className="setting-act sync-quiet" onClick={() => call('/api/sync/peer', { addr: '' })}>Disconnect</button>
+        </div>
+      </div> : <form className="setting-row sync-row" onSubmit={connect}>
+        <div className="setting-copy">
+          <b>Sync with another device</b>
+          <small>Enter the address and code shown on the other device</small>
+          {connectError && <small className="sync-error">{connectError}</small>}
+        </div>
+        <div className="sync-fields">
+          <div className="link-input-wrap sync-input">
+            <label htmlFor="syncAddr" className="sr-only">Address</label>
+            <input id="syncAddr" value={addr} onChange={(event) => setAddr(event.target.value)} placeholder="192.168.1.23:8422" autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={connecting}/>
+          </div>
+          <div className="link-input-wrap sync-input">
+            <label htmlFor="syncCode" className="sr-only">Code</label>
+            <input id="syncCode" value={code} onChange={(event) => setCode(event.target.value)} placeholder="XXXX-XXXX-XXXX" autoCapitalize="characters" autoComplete="off" spellCheck={false} disabled={connecting}/>
+          </div>
+          <button className="setting-act" type="submit" disabled={connecting || !addr.trim() || !code.trim()}>{connecting ? 'Connecting...' : 'Connect'}</button>
+        </div>
+      </form>}
+    </div>
+  </section>;
+}
+
 // A list that is one tab stop: arrows move between rows, Enter or Space plays.
 const rowKeys = (fn, onTop, isLogicalFirst = false) => (event) => {
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -449,6 +539,7 @@ function App() {
   const sideDrag = useRef(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [syncStatus, setSyncStatus] = useState(null);
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveContains, setSaveContains] = useState(null);
   const [linkOpen, setLinkOpen] = useState(false);
@@ -1297,6 +1388,43 @@ function App() {
   }, [bgDownload, dismissToast, linkValue, loadLinks, loadPlaylist, startBackgroundDownload, toast]);
 
   const goHome = useCallback(() => { setQuery(''); setView({ type: 'home' }); }, []);
+
+  useEffect(() => {
+    if (!settingsOpen) return undefined;
+    let alive = true;
+    const load = () => API('/api/sync').then((st) => { if (alive && st?.hub) setSyncStatus(st); }).catch(() => {});
+    load();
+    const timer = setInterval(load, 2000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [settingsOpen]);
+
+  const syncViewRef = useRef(view);
+  const syncRevRef = useRef(null);
+  useEffect(() => { syncViewRef.current = view; }, [view]);
+  useEffect(() => {
+    let alive = true;
+    const check = () => {
+      if (document.visibilityState !== 'visible') return;
+      API('/api/sync').then(async (st) => {
+        if (!alive || typeof st?.rev !== 'number') return;
+        const previous = syncRevRef.current;
+        syncRevRef.current = st.rev;
+        if (previous === null || st.rev === previous) return;
+        const rows = await loadLinks();
+        const current = syncViewRef.current;
+        if (!alive || current.type !== 'playlist') return;
+        const row = rows.find((link) => link.name === current.name);
+        if (!row) { goHome(); return; }
+        warmedPlaylists.current.delete(row.url || row.name || '');
+        const full = await API(`/api/links/get?url=${encodeURIComponent(row.url || '')}`);
+        if (alive && !full?.error && syncViewRef.current === current) setPlaylist((full.tracks || []).filter((t) => t?.t));
+      }).catch(() => {});
+    };
+    check();
+    const timer = setInterval(check, 5000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [loadLinks, goHome]);
+
   useEffect(() => {
     if (!linkOpen) return;
     document.getElementById('plink')?.focus();
@@ -1639,6 +1767,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
               <div className="setting-row" onClick={toggleRow}><div className="setting-copy"><b>Track change notifications</b></div><button className={`setting-switch ${notifyTrackChanges ? 'enabled' : ''}`} role="switch" aria-checked={notifyTrackChanges} aria-label="Track change notifications" onClick={() => setNotifyTrackChanges((value) => { const next = !value; try { localStorage.setItem('kot_notify_track_changes', next ? '1' : '0'); } catch {} return next; })}><i/></button></div>
             </div>
           </section>
+          <SyncSettings status={syncStatus} setStatus={setSyncStatus} toast={toast}/>
           <p className="settings-foot">{/^v?\d/.test(versionLabel || '') ? 'Version ' : ''}<span id="appVersion">{versionLabel}</span>{versionNote ? ` · ${versionNote}` : null}</p>
           {updateState?.supported && <section className="settings-group">
             <h3 className="settings-label">Updates</h3>
