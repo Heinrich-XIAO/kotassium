@@ -1,10 +1,39 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Settings2, RefreshCw, Download, RotateCw, Repeat, Repeat1 } from 'lucide-react';
 
 const API = (path) => fetch(path).then((r) => r.json());
 const postJSON = (path, data) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then((r) => r.json());
 const trackKey = (t) => `${t?.t || ''}|${t?.a || ''}`;
+const normSearch = (s) => String(s || '')
+  .normalize('NFKD')
+  .replace(/\p{M}/gu, '')
+  .replace(/[’‘]/g, "'")
+  .replace(/[–—]/g, '-')
+  .replace(/[øØ]/g, 'o')
+  .replace(/[łŁ]/g, 'l')
+  .replace(/[æÆ]/g, 'ae')
+  .replace(/[œŒ]/g, 'oe')
+  .replace(/ß/g, 'ss')
+  .toLowerCase()
+  .replace(/['`]/g, '')
+  .replace(/[^\p{L}\p{N}]+/gu, ' ')
+  .trim();
+const indexPlaylist = (tracks) => tracks.map((track, index) => ({
+  track,
+  index,
+  hay: normSearch(`${track.t || ''} ${track.a || ''} ${track.album || ''}`),
+}));
+const filterPlaylist = (indexed, rawQuery) => {
+  const tokens = normSearch(rawQuery).split(/\s+/).filter(Boolean);
+  if (!tokens.length) return indexed;
+  const out = [];
+  for (let i = 0; i < indexed.length; i++) {
+    const item = indexed[i];
+    if (tokens.every((tok) => item.hay.includes(tok))) out.push(item);
+  }
+  return out;
+};
 const fmt = (ms) => { const n = Math.round((Number(ms) || 0) / 1000); return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`; };
 const secs = (s) => `${Math.floor((Number(s) || 0) / 60)}:${String(Math.round(s || 0) % 60).padStart(2, '0')}`;
 const hue = (name) => { let h = 0; for (const c of String(name || '?')) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % 360; };
@@ -48,7 +77,7 @@ function Icon({ name, size = 20, children }) {
   const p = {
     library: <path d="M2.7 3L5.2 3L5.2 21L2.7 21ZM6.7 3L9.2 3L9.2 21L6.7 21ZM10.7 3.6L21.3 5L21.3 19L10.7 20.4Z" fill="currentColor" stroke="none" />,
     home: <path d="M12 3.5L21 11.5L18.5 11.5L18.5 20.5L13.5 20.5L13.5 14.5L10.5 14.5L10.5 20.5L5.5 20.5L5.5 11.5L3 11.5Z" fill="currentColor" stroke="none" />,
-    search: <><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></>,
+    search: <><circle cx="10.5" cy="10.5" r="7"/><path d="m20.5 20.5-4.3-4.3"/></>,
     close: <><path d="m5 5 14 14M19 5 5 19"/></>,
     chevronDown: <><path d="m6 9 6 6 6-6"/></>,
     browse: <path d="M3 3.75L16 3.75L16 5.75L3 5.75ZM3 7.5L16 7.5L16 9.5L3 9.5ZM3 11.25L21 11.25L21 18.75A1.5 1.5 0 0 1 19.5 20.25L4.5 20.25A1.5 1.5 0 0 1 3 18.75Z" fill="currentColor" stroke="none" />,
@@ -212,11 +241,17 @@ const toggleRow = (event) => {
 };
 
 // A list that is one tab stop: arrows move between rows, Enter or Space plays.
-const rowKeys = (fn) => (event) => {
+const rowKeys = (fn, onTop, isLogicalFirst = false) => (event) => {
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault();
     const rows = [...(event.currentTarget.closest('#fsQrows, #dfsQrows, #tbl')?.querySelectorAll('[role=button]') || [])];
-    rows[rows.indexOf(event.currentTarget) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+    const idx = rows.indexOf(event.currentTarget);
+    if (event.key === 'ArrowUp' && isLogicalFirst && onTop) { onTop(); return; }
+    rows[idx + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+  } else if (event.key === 'Escape' && onTop) {
+    event.preventDefault();
+    event.stopPropagation();
+    onTop();
   } else onActivate(fn)(event);
 };
 
@@ -265,7 +300,7 @@ const WINDOW_ROWS = 80; // below this, render everything: no listener, no window
 function WindowList({ count, renderRow }) {
   const OVERSCAN = 10;
   const hostRef = useRef(null);
-  const [range, setRange] = useState({ start: 0, end: Math.min(count, 40) });
+  const [range, setRange] = useState({ start: 0, end: Math.min(count, 40), firstVisible: 0 });
   useEffect(() => {
     const scroller = document.getElementById('main');
     const host = hostRef.current;
@@ -278,7 +313,8 @@ function WindowList({ count, renderRow }) {
       const relBottom = relTop + scroller.clientHeight;
       const start = Math.max(0, Math.floor(relTop / ROW_H) - OVERSCAN);
       const end = Math.min(count, Math.ceil(relBottom / ROW_H) + OVERSCAN);
-      setRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+      const firstVisible = count > 0 ? Math.max(start, Math.min(end - 1, Math.max(0, Math.floor(relTop / ROW_H)))) : 0;
+      setRange((prev) => (prev.start === start && prev.end === end && prev.firstVisible === firstVisible ? prev : { start, end, firstVisible }));
     };
     const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
     scroller.addEventListener('scroll', schedule, { passive: true });
@@ -293,11 +329,12 @@ function WindowList({ count, renderRow }) {
   }, [count]);
   const start = Math.min(range.start, count);
   const end = Math.min(range.end, count);
+  const firstVisible = Math.max(start, Math.min(Math.max(start, end - 1), range.firstVisible));
   return <div ref={hostRef} style={{ position: 'relative', height: count * ROW_H, overflowAnchor: 'none' }}>
     {Array.from({ length: Math.max(0, end - start) }, (_, k) => {
       const idx = start + k;
       return <div key={idx} style={{ position: 'absolute', top: idx * ROW_H, left: 0, right: 0 }}>
-        {renderRow(idx)}
+        {renderRow(idx, idx === firstVisible)}
       </div>;
     })}
   </div>;
@@ -358,6 +395,30 @@ function App() {
     return () => main.removeEventListener('scroll', onScroll);
   }, [view]);
   const [playlist, setPlaylist] = useState([]);
+  const [playlistFilterState, setPlaylistFilterState] = useState({ view: null, value: '' });
+  const playlistFilter = playlistFilterState.view === view ? playlistFilterState.value : '';
+  const setPlaylistFilter = useCallback((value) => setPlaylistFilterState({ view, value }), [view]);
+  const deferredRawFilter = useDeferredValue(playlistFilter);
+  const deferredPlaylistFilter = playlistFilter ? deferredRawFilter : '';
+  const [playlistSearchState, setPlaylistSearchState] = useState({ view: null, open: false });
+  const playlistSearchOpen = playlistSearchState.view === view ? playlistSearchState.open : false;
+  const setPlaylistSearchOpen = useCallback((open) => setPlaylistSearchState({ view, open }), [view]);
+  const plSearchInputRef = useRef(null);
+  const prevFilterRef = useRef('');
+  useEffect(() => {
+    prevFilterRef.current = '';
+  }, [view]);
+  useEffect(() => {
+    if (prevFilterRef.current === playlistFilter) return;
+    prevFilterRef.current = playlistFilter;
+    const main = document.getElementById('main');
+    const head = document.getElementById('plhead');
+    if (main && head && main.scrollTop > head.offsetHeight) {
+      main.scrollTop = head.offsetHeight;
+    }
+  }, [playlistFilter]);
+  const indexedPlaylist = useMemo(() => indexPlaylist(playlist), [playlist]);
+  const filteredPlaylist = useMemo(() => filterPlaylist(indexedPlaylist, deferredPlaylistFilter), [indexedPlaylist, deferredPlaylistFilter]);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState([]);
   const [searching, setSearching] = useState(false);
@@ -1184,13 +1245,27 @@ function App() {
   useEffect(() => {
     const onKeyDown = (event) => {
       const focus = document.activeElement;
-      if (event.code === 'Space' && !/INPUT|TEXTAREA|SELECT|BUTTON|A/.test(focus?.tagName || '') && !focus?.closest?.('[role=button],[role=link],[role=slider],[role=switch],[role=radio]')) {
+      const inEditable = /INPUT|TEXTAREA|SELECT/.test(focus?.tagName || '') || focus?.isContentEditable;
+      if (event.code === 'Space' && !inEditable && !/BUTTON|A/.test(focus?.tagName || '') && !focus?.closest?.('[role=button],[role=link],[role=slider],[role=switch],[role=radio]')) {
         event.preventDefault(); togglePlay();
+        return;
+      }
+      const openPlSearch = view.type === 'playlist' && playlist.length > 0 && !settingsOpen && !linkOpen && !mobilePlayer && !desktopPlayer && !saveOpen && !(drawerOpen && narrow) && (
+        ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'f') ||
+        (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey && !inEditable)
+      );
+      if (openPlSearch) {
+        event.preventDefault();
+        setPlaylistSearchOpen(true);
+        requestAnimationFrame(() => {
+          plSearchInputRef.current?.focus();
+          plSearchInputRef.current?.select();
+        });
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [togglePlay]);
+  }, [togglePlay, view.type, playlist.length, settingsOpen, linkOpen, mobilePlayer, desktopPlayer, saveOpen, drawerOpen, narrow, setPlaylistSearchOpen]);
 
   const search = useCallback(async () => {
     const q = query.trim(); if (!q) return;
@@ -1495,11 +1570,11 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
     const key = trackKey(current);
     return tracks[currentIndex] && trackKey(tracks[currentIndex]) === key ? currentIndex : tracks.findIndex((t) => trackKey(t) === key);
   };
-  const trackRow = (tracks, mode, i, activeIndex) => {
+  const trackRow = (tracks, mode, i, activeIndex, origIndex = i, fullTracks = tracks, isTabStop = i === 0, onTop = null, isLogicalFirst = i === 0) => {
     const track = tracks[i];
-    const active = i === activeIndex;
-    return <div className={`${mode === 'search' ? 'srow' : 'row'}${active ? ' playing' : ''}`} key={`${trackKey(track)}-${i}`} role="button" tabIndex={i === 0 ? 0 : -1} aria-label={`Play ${track.t}${track.a ? ` by ${track.a}` : ''}`} onClick={() => mode === 'search' ? playIndex(i, tracks, '') : playIndex(i, tracks, view.name)} onKeyDown={rowKeys(() => mode === 'search' ? playIndex(i, tracks, '') : playIndex(i, tracks, view.name))}>
-      {mode === 'search' ? <><button className="rbtn" tabIndex={-1} data-tooltip="Play" aria-label="Play"><Icon name="play" size={16}/></button><div className="rtxt" style={{ flex: 1 }}><b>{track.t}</b><small>{track.a}</small></div><span className="stag">{track.source}</span>{track.full === false ? <span className="stream-only">stream only</span> : <span/>}<span/><span/></> : <><div><span className="trnum">{active ? <span className={`bars${paused ? ' paused' : ''}`}><i/><i/><i/><i/></span> : <><span className="trn">{i + 1}</span><span className="trplay" aria-hidden="true"><Icon name="play" size={16}/></span></>}</span></div><div className="rt"><div className="track-cover" style={{ background: coverBackground(track.cover, track.album || track.t) }} onMouseEnter={() => warmCover(track.cover)}></div><div className="rtxt"><b>{track.t}</b><small>{track.a}</small></div></div><div className="ralb">{track.album || ''}</div><div className="rdura">{fmt(track.ms)}</div></>}
+    const active = (mode === 'search' ? i : origIndex) === activeIndex;
+    return <div className={`${mode === 'search' ? 'srow' : 'row'}${active ? ' playing' : ''}`} key={`${trackKey(track)}-${origIndex}`} role="button" tabIndex={isTabStop ? 0 : -1} aria-label={`Play ${track.t}${track.a ? ` by ${track.a}` : ''}`} onClick={() => mode === 'search' ? playIndex(i, tracks, '') : playIndex(origIndex, fullTracks, view.name)} onKeyDown={rowKeys(() => mode === 'search' ? playIndex(i, tracks, '') : playIndex(origIndex, fullTracks, view.name), onTop, isLogicalFirst)}>
+      {mode === 'search' ? <><button className="rbtn" tabIndex={-1} data-tooltip="Play" aria-label="Play"><Icon name="play" size={16}/></button><div className="rtxt" style={{ flex: 1 }}><b>{track.t}</b><small>{track.a}</small></div><span className="stag">{track.source}</span>{track.full === false ? <span className="stream-only">stream only</span> : <span/>}<span/><span/></> : <><div><span className="trnum">{active ? <span className={`bars${paused ? ' paused' : ''}`}><i/><i/><i/><i/></span> : <><span className="trn">{origIndex + 1}</span><span className="trplay" aria-hidden="true"><Icon name="play" size={16}/></span></>}</span></div><div className="rt"><div className="track-cover" style={{ background: coverBackground(track.cover, track.album || track.t) }} onMouseEnter={() => warmCover(track.cover)}></div><div className="rtxt"><b>{track.t}</b><small>{track.a}</small></div></div><div className="ralb">{track.album || ''}</div><div className="rdura">{fmt(track.ms)}</div></>}
     </div>;
   };
   const trackRows = (tracks, mode) => { const activeIndex = activeRow(tracks, mode); return tracks.map((_, i) => trackRow(tracks, mode, i, activeIndex)); };
@@ -1507,11 +1582,18 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
   const renderMain = () => {
     if (view.type === 'playlist') {
       const activeIndex = activeRow(playlist, 'playlist');
-      return <><div id="plhead" style={{ background: `linear-gradient(180deg,hsl(${hue(view.name)},65%,30%),hsl(${(hue(view.name) + 40) % 360},60%,22%) 60%,#12121200)` }}><div id="plx" style={{ background: coverBackground(linkCover(links.find((l) => l.name === view.name)), view.name) }}>{coverInitial(view.name, linkCover(links.find((l) => l.name === view.name)))}</div><div className="plinfo"><h1>{view.name}</h1><p>{playlist.length} song{playlist.length === 1 ? '' : 's'}</p></div></div><div id="plactions" className={plStuck ? 'stuck' : ''}><button id="bigplay" onClick={(!!currentTrack && playingPlaylist === view.name) ? togglePlay : playList} data-tooltip={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'} aria-label={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'}><PillFace icon={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'pause' : 'play'} label={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'} labels={['Play', 'Pause']}/></button><b className="plstick">{view.name}</b>{shuffleButton('shuf2', 20)}<button id="rb2" className={`aicon ${repeat ? 'on' : ''}`} aria-pressed={repeat !== 0} onClick={toggleRepeat} data-tooltip="Repeat" aria-label="Repeat"><Icon name="repeat" size={20}/></button></div><div id="tbl" className={playlist.some((t) => t.album) ? '' : 'no-album'}><div className="tr-head"><span>#</span><span>Title</span><span>Album</span><span className="tdur" aria-label="Duration"><Icon name="clock" size={16}/></span></div>{playlist.length > WINDOW_ROWS ? <WindowList count={playlist.length} renderRow={(i) => trackRow(playlist, 'playlist', i, activeIndex)} /> : trackRows(playlist, 'playlist')}</div></>;
+      const filterTrimmed = playlistFilter.trim();
+      const deferredTrimmed = deferredPlaylistFilter.trim();
+      const searchVisible = playlistSearchOpen || !!filterTrimmed;
+      const focusPlSearch = () => {
+        if (plSearchInputRef.current && (searchVisible || !narrow)) plSearchInputRef.current.focus();
+      };
+      const statusText = !deferredTrimmed ? '' : filteredPlaylist.length === 0 ? `No songs matching ${deferredTrimmed}` : `${filteredPlaylist.length} of ${playlist.length} song${playlist.length === 1 ? '' : 's'}`;
+      return <><div id="plhead" style={{ background: `linear-gradient(180deg,hsl(${hue(view.name)},65%,30%),hsl(${(hue(view.name) + 40) % 360},60%,22%) 60%,#12121200)` }}><div id="plx" style={{ background: coverBackground(linkCover(links.find((l) => l.name === view.name)), view.name) }}>{coverInitial(view.name, linkCover(links.find((l) => l.name === view.name)))}</div><div className="plinfo"><h1>{view.name}</h1><p>{playlist.length} song{playlist.length === 1 ? '' : 's'}</p></div></div><div id="plactions" className={plStuck ? 'stuck' : ''}><button id="bigplay" onClick={(!!currentTrack && playingPlaylist === view.name) ? togglePlay : playList} data-tooltip={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'} aria-label={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'}><PillFace icon={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'pause' : 'play'} label={(!!currentTrack && playingPlaylist === view.name) && !paused ? 'Pause' : 'Play'} labels={['Play', 'Pause']}/></button><b className="plstick">{view.name}</b>{shuffleButton('shuf2', 20)}<button id="rb2" className={`aicon ${repeat ? 'on' : ''}`} aria-pressed={repeat !== 0} onClick={toggleRepeat} data-tooltip="Repeat" aria-label="Repeat"><Icon name="repeat" size={20}/></button>{playlist.length > 0 && <><button id="plSearchToggle" type="button" className={`aicon${searchVisible ? ' on' : ''}`} aria-expanded={searchVisible} aria-controls="plSearch" data-tooltip={searchVisible ? 'Close playlist search' : 'Search in playlist'} aria-label={searchVisible ? 'Close playlist search' : 'Search in playlist'} onMouseDown={(e) => e.preventDefault()} onClick={() => { if (searchVisible) { setPlaylistFilter(''); setPlaylistSearchOpen(false); } else { setPlaylistSearchOpen(true); requestAnimationFrame(() => plSearchInputRef.current?.focus()); } }}><Icon name="search" size={20}/></button><div id="plSearch" className={`${filterTrimmed ? 'filled' : ''}${searchVisible ? ' open' : ''}`} onMouseDown={(e) => { if (!e.target.closest('input')) e.preventDefault(); }} onClick={(e) => { if (!e.target.closest('button')) plSearchInputRef.current?.focus(); }}><Icon name="search" size={16}/><input ref={plSearchInputRef} id="plSearchInput" type="text" role="searchbox" enterKeyHint="search" autoComplete="off" spellCheck={false} aria-label={`Search in ${view.name}`} placeholder="Search in playlist" value={playlistFilter} onChange={(e) => setPlaylistFilter(e.target.value)} onBlur={(e) => { if (!playlistFilter.trim() && !e.relatedTarget?.closest?.('#plSearchToggle,#plSearchClear,#tbl')) setPlaylistSearchOpen(false); }} onKeyDown={(e) => { if (e.nativeEvent.isComposing || e.keyCode === 229) return; if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (playlistFilter) setPlaylistFilter(''); else { setPlaylistSearchOpen(false); if (narrow) document.getElementById('plSearchToggle')?.focus(); else e.currentTarget.blur(); } } else if (e.key === 'Enter' && filterTrimmed) { e.preventDefault(); const top = filterPlaylist(indexedPlaylist, playlistFilter)[0]; if (top) playIndex(top.index, playlist, view.name); } else if (e.key === 'ArrowDown' && filteredPlaylist.length > 0) { e.preventDefault(); const main = document.getElementById('main'); const head = document.getElementById('plhead'); if (main && head && main.scrollTop > head.offsetHeight) { main.scrollTop = head.offsetHeight; requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector('#tbl [role=button]')?.focus())); } else { document.querySelector('#tbl [role=button]')?.focus(); } } }} />{deferredTrimmed && <span className="pl-search-count" aria-hidden="true">{filteredPlaylist.length}/{playlist.length}</span>}<button id="plSearchClear" type="button" onClick={() => { setPlaylistFilter(''); plSearchInputRef.current?.focus(); }} data-tooltip="Clear filter" aria-label="Clear filter"><Icon name="close" size={16}/></button><span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{statusText}</span></div></>}</div><div id="tbl" className={`${playlist.some((t) => t.album) ? '' : 'no-album'}${filterTrimmed || deferredTrimmed ? ' filtered' : ''}`}>{playlist.length > 0 && deferredTrimmed && filteredPlaylist.length === 0 ? <div className="pl-empty"><p>No songs matching “{deferredTrimmed}”</p><button type="button" className="pl-empty-clear" onClick={() => { setPlaylistFilter(''); plSearchInputRef.current?.focus(); }}>Clear search</button></div> : <><div className="tr-head"><span>#</span><span>Title</span><span>Album</span><span className="tdur" aria-label="Duration"><Icon name="clock" size={16}/></span></div>{filteredPlaylist.length > WINDOW_ROWS ? <WindowList count={filteredPlaylist.length} renderRow={(i, first) => trackRow([filteredPlaylist[i].track], 'playlist', 0, activeIndex, filteredPlaylist[i].index, playlist, first, focusPlSearch, i === 0)} /> : filteredPlaylist.map((item, i) => trackRow([item.track], 'playlist', 0, activeIndex, item.index, playlist, i === 0, focusPlSearch, i === 0))}</>}</div></>;
     }
     if (view.type === 'search') {
       const activeIndex = activeRow(results, 'search');
-      return <div id="search-results">{searching ? <div id="homeView"><h2>Searching “{view.query}”…</h2></div> : <><div id="homeView"><h2>Results for “{view.query}”</h2></div><div id="tbl" style={{ paddingTop: 0 }}>{results.length ? <><div className="tr-head"><span></span><span>Title</span><span>Source</span><span></span></div>{results.length > WINDOW_ROWS ? <WindowList count={results.length} renderRow={(i) => trackRow(results, 'search', i, activeIndex)} /> : trackRows(results, 'search')}</> : <div id="empty">No results from any source.</div>}</div></>}</div>;
+      return <div id="search-results">{searching ? <div id="homeView"><h2>Searching “{view.query}”…</h2></div> : <><div id="homeView"><h2>Results for “{view.query}”</h2></div><div id="tbl" style={{ paddingTop: 0 }}>{results.length ? <><div className="tr-head"><span></span><span>Title</span><span>Source</span><span></span></div>{results.length > WINDOW_ROWS ? <WindowList count={results.length} renderRow={(i, first) => trackRow(results, 'search', i, activeIndex, i, results, first)} /> : trackRows(results, 'search')}</> : <div id="empty">No results from any source.</div>}</div></>}</div>;
     }
     const featured = links.length ? Math.max(0, links.findIndex((l) => l.name === (playingPlaylist || lastPlaylist))) : -1;
     const feature = featured < 0 ? null : (() => {

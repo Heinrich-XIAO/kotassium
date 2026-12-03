@@ -647,6 +647,42 @@ body.dfs #dfsQueue{display:flex}
 @media(min-width:1600px){.tr-head,.row{grid-template-columns:36px minmax(0,640px) minmax(0,1fr) 60px}}
 /* Phone: the section title sits one step under the 24px hero title. */
 @media(max-width:820px){#homeView h2{font-size:16px;margin-bottom:12px}}
+/* In-playlist search */
+#plSearchToggle{display:none}
+#plSearch{margin-left:auto;display:flex;align-items:center;gap:8px;height:40px;flex:0 1 220px;min-width:140px;max-width:100%;padding:0 12px;border-radius:999px;background:#ffffff12;border:1px solid #ffffff14;transition:flex-basis .18s,background .15s,border-color .15s;box-sizing:border-box;cursor:text}
+#plSearch:hover{background:#ffffff1c}
+#plSearch:focus-within,#plSearch.filled{flex-basis:268px;background:#242424;border-color:#ffffff29}
+#plSearch.filled{padding:0 8px 0 12px}
+#plSearch:has(#plSearchInput:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+#plSearch>svg{width:16px;height:16px;color:var(--text-2);flex:none}
+#plSearchInput{flex:1;min-width:0;height:100%;background:none;border:0;outline:0;color:var(--text);font:inherit;font-size:14px}
+#plSearchInput::placeholder{color:var(--text-2)}
+.pl-search-count{font-size:12px;color:var(--text-2);font-variant-numeric:tabular-nums;flex:none;white-space:nowrap}
+#plSearchClear{position:relative;display:none;place-items:center;width:24px;height:24px;border-radius:50%;color:var(--text-2);flex:none;padding:0;background:none;border:0;cursor:pointer;transition:color .15s,background .15s,transform .1s}
+#plSearchClear::after{content:'';position:absolute;inset:-10px}
+#plSearch.filled #plSearchClear{display:grid}
+#plSearchClear:hover{color:var(--text);background:#ffffff1a}
+#plSearchClear:active,.pl-empty-clear:active{transform:scale(.94)}
+#plSearchClear svg{width:16px;height:16px}
+#tbl.filtered{min-height:100%}
+.pl-empty{padding:40px 12px;text-align:center;color:var(--text-2);display:flex;flex-direction:column;align-items:center;gap:12px}
+.pl-empty p{margin:0;max-width:100%;overflow-wrap:anywhere;font-size:14px;color:var(--text-2)}
+.pl-empty-clear{height:40px;padding:0 18px;border-radius:999px;background:#ffffff14;color:var(--text);font-size:14px;font-weight:var(--font-weight-semibold);border:1px solid #ffffff1f;cursor:pointer;transition:background .15s,transform .1s}
+.pl-empty-clear:hover{background:#ffffff24}
+@media(min-width:821px){#main{scroll-padding-top:132px}}
+@media(min-width:821px) and (max-height:760px){#main{scroll-padding-top:112px}}
+@media(max-width:820px){
+  #main{scroll-padding-top:80px}
+  #main:has(#plSearch.open){scroll-padding-top:136px}
+  #plactions{flex-wrap:wrap;column-gap:10px;row-gap:10px}
+  .plstick{font-size:18px}
+  #plSearchToggle{display:grid;margin-left:auto}
+  #plSearch{display:none;flex:1 0 100%;min-width:0;width:100%;margin-left:0;height:44px}
+  #plSearch.open{display:flex}
+  #plSearch:focus-within,#plSearch.filled{flex-basis:100%}
+  #plSearchInput{font-size:16px}
+  .pl-empty-clear{height:44px}
+}
 </style></head><body>
 <div id="root"></div>
 <script src="/app.js" defer></script>

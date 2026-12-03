@@ -383,8 +383,8 @@ class ReactParityTests(unittest.TestCase):
         self.assertNotIn("height: (count - end) * ROW_H", self.app)
         self.assertIn("position: 'relative', height: count * ROW_H, overflowAnchor: 'none'", self.app)
         self.assertIn("position: 'absolute', top: idx * ROW_H, left: 0, right: 0", self.app)
-        self.assertIn("trackRow(playlist, 'playlist', i, activeIndex)", self.app)
-        self.assertIn("trackRow(results, 'search', i, activeIndex)", self.app)
+        self.assertIn("trackRow([filteredPlaylist[i].track], 'playlist', 0, activeIndex, filteredPlaylist[i].index, playlist, first, focusPlSearch, i === 0)", self.app)
+        self.assertIn("trackRow(results, 'search', i, activeIndex, i, results, first)", self.app)
 
 
 if __name__ == "__main__":
