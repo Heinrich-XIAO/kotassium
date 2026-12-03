@@ -24,7 +24,7 @@ OPTIONS = {
     # pywebview >=5.4 includes the py2app bridge-resource fix; truststore
     # delegates TLS verification to macOS Security.framework inside the bundle.
     "packages": ["webview", "truststore"],
-    "includes": ["serve_web", "spotify_get", "notify", "updater", "titlebar_macos"],
+    "includes": ["serve_web", "spotify_get", "playlist_sync", "notify", "updater", "titlebar_macos"],
     "iconfile": ICON,
     # Linux-only modules: don't try to bundle PyGObject / MPRIS on macOS.
     "excludes": ["gi", "mpris_linux"],

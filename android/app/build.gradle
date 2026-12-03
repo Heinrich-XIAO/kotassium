@@ -96,7 +96,7 @@ chaquopy {
 // the modules serve_web.py imports at startup.
 def stageServer = tasks.register("stageServer", Sync) {
     from(repoRoot) {
-        include "serve_web.py", "spotify_get.py", "updater.py"
+        include "serve_web.py", "spotify_get.py", "playlist_sync.py", "updater.py"
     }
     into genPython
 }

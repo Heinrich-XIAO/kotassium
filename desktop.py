@@ -219,6 +219,7 @@ def run(host, port, dev=False, no_window=False, notify_tracks=True, remote=None)
             return 1
 
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        serve_web.sync_boot()
         print("[kotassium] %s:%d  lib=%s" % (host, port, serve_web.LIB), flush=True)
 
         try:

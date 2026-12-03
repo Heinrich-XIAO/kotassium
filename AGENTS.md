@@ -103,7 +103,7 @@ exactly one of these lines as the message's last line:
   the app — music and downloads — the moment the screen turns off. The wake
   and Wi-Fi locks are held *only* while a download runs (the `JOB_HOOK`), never
   while idle; local mode starts the service, remote mode must stop it. The Gradle build copies
-  `serve_web.py`, `spotify_get.py`, `updater.py` and `web/` from the repo root
+  `serve_web.py`, `spotify_get.py`, `playlist_sync.py`, `updater.py` and `web/` from the repo root
   into the APK, so there is still exactly one copy of the server and the page.
   The URL is baked at build time (`-PkotassiumUrl=`, CI reads the
   `KOTASSIUM_URL` repo variable); with no URL the first launch offers **This

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 PYTHON=${PYTHON:-python3}
 
 "$PYTHON" -m unittest discover -s tests -v
-"$PYTHON" -m py_compile desktop.py mpris_linux.py notify.py serve_web.py spotify_get.py titlebar_macos.py updater.py
+"$PYTHON" -m py_compile desktop.py mpris_linux.py notify.py playlist_sync.py serve_web.py spotify_get.py titlebar_macos.py updater.py
 
 if command -v npm >/dev/null 2>&1; then
     npm ci

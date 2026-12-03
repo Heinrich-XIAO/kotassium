@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """serve_web.py - Kotassium as a plain website for fast iteration."""
-import argparse, base64, gzip, hashlib, hmac, html, http.cookiejar, http.cookies, ipaddress, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import argparse, base64, gzip, hashlib, hmac, html, http.cookiejar, http.cookies, ipaddress, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
+import playlist_sync
 import updater
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -352,16 +353,63 @@ def read_links():
         except Exception:
             return []
 
-def write_links(data):
+def _write_json(path, data, mode=0o644):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+def _read_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+def now_ms():
+    return int(time.time() * 1000)
+
+# Playlist state is a CRDT (playlist_sync.py). links.json is only the view of
+# it that the rest of the app reads; the deletion and removal stamps live in
+# sync.json beside it. Every write goes through mutate().
+_sync_rev = 0
+_sync_wake = threading.Event()
+
+def _sync_side_path():
+    return os.path.join(os.path.dirname(LINKS), "sync.json")
+
+def load_state():
     with _lock:
-        tmp = LINKS + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f)
-        os.replace(tmp, LINKS)
+        return playlist_sync.from_links(read_links(), _read_json(_sync_side_path()))
+
+def store_state(state):
+    global _sync_rev
+    links, side = playlist_sync.split(state)
+    with _lock:
+        before = playlist_sync.digest(load_state())
+        _write_json(_sync_side_path(), side)
+        _write_json(LINKS, links)
+        if playlist_sync.digest(state) != before:
+            _sync_rev += 1
+            _sync_wake.set()
+
+def mutate(fn):
+    """Apply fn(state) -> delta (or None) under the lock and store the merge."""
+    with _lock:
+        s = load_state()
+        delta = fn(s)
+        if delta is None:
+            return s
+        m = playlist_sync.merge(s, delta)
+        if m != s:
+            store_state(m)
+        return m
 
 def find_link(url):
+    want = playlist_sync.ident(url)
     for e in read_links():
-        if e.get("url") == url:
+        if playlist_sync.ident(e.get("url") or "") == want:
             return e
     return None
 
@@ -400,18 +448,12 @@ def library_ids():
     return {os.path.splitext(n)[0] for n in names if track_name(n)}
 
 def save_link(url, jr):
-    with _lock:
-        links = read_links()
-        links = [e for e in links if e.get("url") != url]
-        e = dict(jr)
-        e["url"] = url
-        e["ts"] = int(time.time())
-        links.insert(0, e)
-        write_links(links)
+    entry = _cover_remote_in(dict(jr))
+    entry["tracks"] = [_cover_remote_in(t) for t in entry.get("tracks") or []]
+    mutate(lambda s: playlist_sync.op_save(s, url, entry, now_ms()))
 
 def drop_link(url):
-    with _lock:
-        write_links([e for e in read_links() if e.get("url") != url])
+    mutate(lambda s: playlist_sync.op_drop(s, url, now_ms()))
 
 def follow(url):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -1207,16 +1249,41 @@ def ytdl(vid, progress=None):
         raise RuntimeError("yt-dlp failed")
     return name
 
+_covers_cache = {"key": None, "map": {}, "files": {}}
+
+def _covers_map(by_file=False):
+    """COVERS_JSON as url -> file name (or file name -> url), reread only when
+    the file changes. The result is shared: callers must not modify it."""
+    try:
+        st = os.stat(COVERS_JSON)
+        key = (COVERS_JSON, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (COVERS_JSON, None, None)
+    if _covers_cache["key"] != key:
+        m = _read_json(COVERS_JSON)
+        m = m if isinstance(m, dict) else {}
+        _covers_cache.update(key=key, map=m, files={f: u for u, f in m.items()})
+    return _covers_cache["files" if by_file else "map"]
+
 def cover_local(url):
     if not url or url.startswith("/cover/"):
         return url
-    try:
-        m = json.load(open(COVERS_JSON))
-    except Exception:
-        m = {}
+    m = _covers_map()
     if url in m:
         return "/cover/" + m[url]
     return url
+
+def cover_remote(c):
+    """The original image URL for a /cover/<file> path, so state never names
+    one device's cache. Unknown paths are returned unchanged."""
+    if not isinstance(c, str) or not c.startswith("/cover/"):
+        return c
+    return _covers_map(by_file=True).get(c[len("/cover/"):], c)
+
+def _cover_remote_in(row):
+    if isinstance(row, dict) and "cover" in row:
+        return {**row, "cover": cover_remote(row["cover"])}
+    return row
 
 _cover_lock = threading.Lock()
 
@@ -1289,6 +1356,388 @@ _warm_lock = threading.Lock()
 def _warm_worker(urls):
     with _warm_lock:
         warm_covers(urls)
+
+# ------------------------------------------------------------ playlist sync
+# Two devices share playlists over the LAN. One turns on "Share this device"
+# (the hub: POST /sync on its own port, guarded by a pairing code); the other
+# stores that address and code and pushes and pulls with it. See AGENTS.md.
+SYNC_PORT = 8422
+WRONG_CODE = "wrong pairing code"
+_SYNC_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+_SYNC_MAX_WIRE = 16 * 1024 * 1024
+_SYNC_MAX_BODY = 64 * 1024 * 1024
+_sync_run_lock = threading.Lock()
+_sync_cfg_lock = threading.Lock()
+_hub_server = None
+_boot_lock = threading.Lock()
+_booted = False
+
+def _idle_peer():
+    return {"name": None, "ok_at": None, "error": None, "busy": False}
+
+_status = {"hub_error": None, "hub_last_peer": None, "peer_status": _idle_peer()}
+
+def _sync_config_path():
+    return os.path.join(STATE, "sync-config.json")
+
+def _new_code():
+    # 248 is the largest multiple of 31 below 256, so reject the rest and no
+    # character is more likely than another.
+    out = []
+    while len(out) < 12:
+        for b in os.urandom(16):
+            if b < 248 and len(out) < 12:
+                out.append(_SYNC_ALPHABET[b % len(_SYNC_ALPHABET)])
+    return "".join(out)
+
+def _norm_code(raw):
+    return "".join(c for c in str(raw or "").upper() if c in _SYNC_ALPHABET)
+
+def _show_code(code):
+    return "-".join(code[i:i + 4] for i in range(0, len(code), 4))
+
+def load_sync_config():
+    cfg = {"hub": {"on": False, "code": "", "port": SYNC_PORT}, "peer": None}
+    raw = _read_json(_sync_config_path())
+    if not isinstance(raw, dict):
+        return cfg
+    hub = raw.get("hub")
+    if isinstance(hub, dict):
+        port = hub.get("port")
+        cfg["hub"] = {"on": hub.get("on") is True, "code": _norm_code(hub.get("code")),
+                      "port": port if type(port) is int and 0 < port < 65536 else SYNC_PORT}
+    peer = raw.get("peer")
+    if isinstance(peer, dict) and isinstance(peer.get("addr"), str) and peer["addr"]:
+        cfg["peer"] = {"addr": peer["addr"], "code": _norm_code(peer.get("code"))}
+    return cfg
+
+def save_sync_config(cfg):
+    _write_json(_sync_config_path(), cfg, mode=0o600)
+
+def device_name():
+    if hasattr(sys, "getandroidapilevel"):
+        return "Android phone"
+    try:
+        name = socket.gethostname() or ""
+    except OSError:
+        name = ""
+    # "Heinrichs-Air.ht.home": the router's DHCP domain is not part of the name.
+    return name.split(".")[0] or "Kotassium"
+
+_addrs_cache = {"at": 0.0, "addrs": []}
+
+def lan_addrs():
+    # getaddrinfo(gethostname()) can stall for seconds on macOS, and the page
+    # polls /api/sync every few seconds.
+    if time.time() - _addrs_cache["at"] < 30:
+        return _addrs_cache["addrs"]
+    out = []
+    def add(a):
+        if a and not a.startswith("127.") and a not in out:
+            out.append(a)
+    try:
+        # connect() on UDP only picks the outgoing interface; nothing is sent.
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("10.255.255.255", 1))
+            add(s.getsockname()[0])
+        finally:
+            s.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except Exception:
+        pass
+    _addrs_cache.update(at=time.time(), addrs=out)
+    return out
+
+def _inflate(raw, limit=_SYNC_MAX_BODY):
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = d.decompress(raw, limit)
+    if d.unconsumed_tail or (len(out) == limit and not d.eof):
+        raise OverflowError("too large")
+    return out
+
+def _warm_missing(state):
+    have = _covers_map()
+    urls = []
+    for pl in state["lists"].values():
+        rows = list(pl["tracks"].values()) + ([pl["meta"]] if pl["meta"] is not None else [])
+        urls += [r.get("cover") for r in rows if isinstance(r.get("cover"), str)]
+    urls = [u for u in dict.fromkeys(urls)
+            if u.startswith(("http://", "https://")) and u not in have]
+    if urls:
+        threading.Thread(target=_warm_worker, args=(urls,), daemon=True).start()
+
+class _SyncHandler(BaseHTTPRequestHandler):
+    """The Share-this-device listener. It answers POST /sync and nothing else,
+    and its only credential is the pairing code."""
+    server_version = "KotassiumSync"
+
+    def log_message(self, fmt, *a):
+        pass
+
+    def _reply(self, code, obj):
+        body = gzip.compress(json.dumps(obj).encode("utf-8"))
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._reply(404, {"error": "not_found"})
+
+    def do_POST(self):
+        if urllib.parse.urlsplit(self.path).path != "/sync":
+            return self._reply(404, {"error": "not_found"})
+        ip = self.client_address[0]
+        if login_blocked(ip):
+            return self._reply(429, {"error": "too_many_attempts"})
+        auth = self.headers.get("Authorization") or ""
+        given = _norm_code(auth[len("Bearer "):]) if auth.startswith("Bearer ") else ""
+        want = load_sync_config()["hub"]["code"]
+        if not want or not given or not hmac.compare_digest(given.encode(), want.encode()):
+            login_note(ip, False)
+            return self._reply(401, {"error": "bad_code"})
+        login_note(ip, True)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._reply(400, {"error": "bad_request"})
+        if n > _SYNC_MAX_WIRE:
+            return self._reply(413, {"error": "too_large"})
+        raw = self.rfile.read(n) if n else b""
+        if (self.headers.get("Content-Encoding") or "").lower() == "gzip":
+            try:
+                raw = _inflate(raw)
+            except OverflowError:
+                return self._reply(413, {"error": "too_large"})
+            except zlib.error:
+                return self._reply(400, {"error": "bad_gzip"})
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return self._reply(400, {"error": "bad_json"})
+        if not isinstance(body, dict):
+            return self._reply(400, {"error": "bad_json"})
+        _status["hub_last_peer"] = {"name": str(body.get("name") or "")[:60], "at": now_ms()}
+        if "state" not in body:
+            d = playlist_sync.digest(load_state())
+            return self._reply(200, {"name": device_name(), "digest": d,
+                                     "same": d == body.get("digest")})
+        try:
+            remote = playlist_sync.parse(body["state"])
+        except (ValueError, TypeError, AttributeError):
+            return self._reply(400, {"error": "bad_state"})
+        m = mutate(lambda s: remote)
+        _warm_missing(remote)
+        self._reply(200, {"name": device_name(), "digest": playlist_sync.digest(m), "state": m})
+
+def hub_start(port):
+    global _hub_server
+    hub_stop()
+    host = os.environ.get("KOTASSIUM_SYNC_HOST", "0.0.0.0")
+    try:
+        srv = ThreadingHTTPServer((host, port), _SyncHandler)
+    except OSError as e:
+        _status["hub_error"] = "could not listen on port %d: %s" % (port, e)
+        return
+    _status["hub_error"] = None
+    _hub_server = srv
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+def hub_stop():
+    global _hub_server
+    srv, _hub_server = _hub_server, None
+    if srv is not None:
+        srv.shutdown()
+        srv.server_close()
+
+def _sync_call(addr, code, payload):
+    req = urllib.request.Request(
+        "http://%s/sync" % addr, method="POST",
+        data=gzip.compress(json.dumps(payload).encode("utf-8")),
+        headers={"Content-Type": "application/json", "Content-Encoding": "gzip",
+                 "Authorization": "Bearer " + code, "User-Agent": "Kotassium"})
+    # LAN addresses must not go through a system proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10) as r:
+            raw = r.read(_SYNC_MAX_WIRE + 1)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise RuntimeError(WRONG_CODE) from None
+        if e.code == 429:
+            raise RuntimeError("too many wrong codes, wait a minute") from None
+        raise RuntimeError("%s answered with HTTP %d" % (addr, e.code)) from None
+    except (urllib.error.URLError, OSError) as e:
+        raise RuntimeError("could not reach %s: %s" % (addr, getattr(e, "reason", e))) from None
+    try:
+        if len(raw) > _SYNC_MAX_WIRE:
+            raise OverflowError
+        reply = json.loads(_inflate(raw).decode("utf-8"))
+    except (ValueError, zlib.error, OverflowError):
+        raise RuntimeError("bad reply from %s" % addr) from None
+    if not isinstance(reply, dict):
+        raise RuntimeError("bad reply from %s" % addr)
+    return reply
+
+def _reply_state(addr, reply):
+    if not isinstance(reply.get("state"), dict):
+        raise RuntimeError("bad reply from %s" % addr)
+    try:
+        return playlist_sync.parse(reply["state"])
+    except (ValueError, TypeError, AttributeError):
+        raise RuntimeError("bad reply from %s" % addr) from None
+
+def sync_once(addr, code):
+    """One round trip with the hub at addr. Returns the hub's name."""
+    with _sync_run_lock:
+        name = device_name()
+        s = load_state()
+        reply = _sync_call(addr, code, {"name": name, "digest": playlist_sync.digest(s)})
+        if reply.get("same") is not True:
+            reply = _sync_call(addr, code, {"name": name, "digest": playlist_sync.digest(s), "state": s})
+            remote = _reply_state(addr, reply)
+            m = mutate(lambda cur: remote)
+            _warm_missing(remote)
+            if playlist_sync.digest(m) != reply.get("digest"):
+                # Something changed here while the round trip was running.
+                _sync_wake.set()
+        return str(reply.get("name") or addr)[:60]
+
+def _run_peer(addr, code):
+    ps = _status["peer_status"]
+    ps["busy"] = True
+    try:
+        ps.update(name=sync_once(addr, code), ok_at=now_ms(), error=None)
+    except Exception as e:
+        ps["error"] = str(e)[:300]
+    finally:
+        ps["busy"] = False
+
+def _spoke_loop():
+    while True:
+        _sync_wake.wait(15)
+        _sync_wake.clear()
+        peer = load_sync_config()["peer"]
+        # Retrying a revoked code every 15 s keeps the hub's lockout for this
+        # address running forever, so even the new code would get a 429.
+        if peer and _status["peer_status"]["error"] != WRONG_CODE:
+            _run_peer(peer["addr"], peer["code"])
+
+def _migrate_covers():
+    """Once per library: stored playlists named covers by /cover/<file>, which
+    only means something on the device that cached it. Store the original URL."""
+    with _lock:
+        state = load_state()
+        changed = False
+        for pl in state["lists"].values():
+            rows = list(pl["tracks"].values()) + ([pl["meta"]] if pl["meta"] is not None else [])
+            for row in rows:
+                c = row.get("cover")
+                if isinstance(c, str) and c.startswith("/cover/") and cover_remote(c) != c:
+                    row["cover"] = cover_remote(c)
+                    changed = True
+        if changed:
+            store_state(state)
+
+def sync_boot():
+    global _booted
+    with _boot_lock:
+        if _booted:
+            return
+        _booted = True
+    try:
+        _migrate_covers()
+    except Exception as e:
+        print("[kotassium-web] cover migration failed: %s" % str(e)[:120], flush=True)
+    threading.Thread(target=_spoke_loop, daemon=True).start()
+    cfg = load_sync_config()
+    if cfg["hub"]["on"]:
+        hub_start(cfg["hub"]["port"])
+
+def _norm_addr(raw):
+    """host:port for a typed address, "" to disconnect, None when invalid."""
+    a = str(raw or "").strip()
+    if a[:7].lower() == "http://":
+        a = a[7:]
+    a = a.rstrip("/")
+    if not a:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", a):
+        return None
+    if a.count(":") > 1 and not a.startswith("["):
+        a = "[%s]" % a
+    has_port = ("]:" in a) if a.startswith("[") else a.count(":") == 1
+    return a if has_port else a + ":%d" % SYNC_PORT
+
+def sync_status():
+    cfg = load_sync_config()
+    hub, peer = cfg["hub"], None
+    if cfg["peer"]:
+        ps = _status["peer_status"]
+        peer = {"addr": cfg["peer"]["addr"], "name": ps["name"], "ok_at": ps["ok_at"],
+                "error": ps["error"], "busy": ps["busy"]}
+    return {"name": device_name(), "rev": _sync_rev,
+            "hub": {"on": hub["on"], "code": _show_code(hub["code"]) if hub["on"] and hub["code"] else "",
+                    "port": hub["port"], "addrs": lan_addrs() if hub["on"] else [],
+                    "last_peer": _status["hub_last_peer"], "error": _status["hub_error"]},
+            "peer": peer}
+
+def sync_hub_set(j):
+    with _sync_cfg_lock:
+        cfg = load_sync_config()
+        hub = cfg["hub"]
+        on = j.get("on") is True
+        if j.get("new_code") is True or (on and not hub["code"]):
+            hub["code"] = _new_code()
+        hub["on"] = on
+        save_sync_config(cfg)
+    if on:
+        if _hub_server is None:
+            hub_start(hub["port"])
+    else:
+        hub_stop()
+        _status["hub_error"] = None
+    return sync_status()
+
+def sync_peer_set(j):
+    addr = _norm_addr(j.get("addr"))
+    if addr is None:
+        return {"error": "bad address"}
+    if not addr:
+        with _sync_cfg_lock:
+            cfg = load_sync_config()
+            cfg["peer"] = None
+            save_sync_config(cfg)
+        _status["peer_status"].update(_idle_peer())
+        return sync_status()
+    code = _norm_code(j.get("code"))
+    try:
+        name = sync_once(addr, code)
+    except RuntimeError as e:
+        return {"error": str(e)}
+    with _sync_cfg_lock:
+        cfg = load_sync_config()
+        cfg["peer"] = {"addr": addr, "code": code}
+        save_sync_config(cfg)
+    _status["peer_status"].update(_idle_peer(), name=name, ok_at=now_ms())
+    return sync_status()
+
+def _sync_body(raw):
+    try:
+        j = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except ValueError:
+        return None
+    return j if isinstance(j, dict) else None
+
+def _ok_json(obj):
+    return 200, "application/json", json.dumps(obj).encode(), None, False
 
 def handle_post(path, params, raw, hdr):
     pp = urllib.parse.parse_qs(params, keep_blank_values=True)
@@ -1367,25 +1816,33 @@ def handle_post(path, params, raw, hdr):
         if not url or op not in ("add", "remove") or not isinstance(track, dict) \
                 or not str(track.get("t") or "").strip():
             return 400, "application/json", b'{"error":"bad_request"}', None, False
-        def tkey(t):
-            return (str(t.get("t") or "") + "|" + str(t.get("a") or "")) if isinstance(t, dict) else "|"
-        key = tkey(track)
+        track = _cover_remote_in(track)
+        i = playlist_sync.ident(url)
+        now = now_ms()
         with _lock:
-            links = read_links()
-            entry = next((e for e in links if (e.get("url") or "") == url), None)
-            if not entry:
+            if not playlist_sync.alive(load_state(), i):
                 return 404, "application/json", b'{"error":"not_found"}', None, False
-            tracks = list(entry.get("tracks") or [])
             if op == "add":
-                if not any(tkey(t) == key for t in tracks):
-                    tracks.append(track)
+                state = mutate(lambda s: playlist_sync.op_add(s, url, track, now))
             else:
-                tracks = [t for t in tracks if tkey(t) != key]
-            entry["tracks"] = tracks
-            entry["count"] = len(tracks)
-            write_links(links)
+                key = playlist_sync.track_key(track)
+                state = mutate(lambda s: playlist_sync.op_remove(s, url, key, now))
+            count = len(playlist_sync.visible_tracks(state, i))
         return 200, "application/json", json.dumps(
-            {"ok": True, "count": len(tracks), "contains": op == "add"}).encode(), None, False
+            {"ok": True, "count": count, "contains": op == "add"}).encode(), None, False
+    if path == "/api/sync/hub":
+        j = _sync_body(raw)
+        if j is None:
+            return 400, "application/json", b'{"error":"bad_json"}', None, False
+        return _ok_json(sync_hub_set(j))
+    if path == "/api/sync/peer":
+        j = _sync_body(raw)
+        if j is None:
+            return 400, "application/json", b'{"error":"bad_json"}', None, False
+        return _ok_json(sync_peer_set(j))
+    if path == "/api/sync/now":
+        _sync_wake.set()
+        return _ok_json(sync_status())
     return 404, "text/plain", b"nope", None, False
 
 def handle(path, params, hdr):
@@ -1555,6 +2012,8 @@ def handle(path, params, hdr):
             return 200, "application/json", json.dumps({"error": "resolve_failed", "error_description": str(e)[:200]}).encode(), None, False
     if path == "/api/spot/playlist":
         return 200, "application/json", b'{"tracks":[]}', None, False
+    if path == "/api/sync":
+        return _ok_json(sync_status())
     if path == "/api/links":
         slim = []
         for e in read_links():
@@ -1846,6 +2305,7 @@ def serve_local(port=PORT):
             updater.configure_tls()
             _local_server = make_server("127.0.0.1", port)
             threading.Thread(target=_local_server.serve_forever, daemon=True).start()
+            sync_boot()
         return _local_server.server_address[1]
 
 def main(argv=None):
@@ -1857,6 +2317,7 @@ def main(argv=None):
     if not a.host.startswith("127.") and not a.host.startswith("::1") and a.host != "localhost":
         print("[kotassium-web] WARNING: bound to %s - anyone who can reach this port can read and delete playlists" % a.host, flush=True)
     srv = make_server(a.host, a.port)
+    sync_boot()
     print("[kotassium-web] UI: " + os.path.join(BASE, "web", "index.html"))
     print("[kotassium-web] lib: " + LIB)
     print("[kotassium-web] http://%s:%d/" % (a.host, a.port), flush=True)
