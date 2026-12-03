@@ -100,6 +100,29 @@ What differs from desktop, and why:
 - **Size.** The CPython runtime makes the APK ~44 MB instead of tens of
   kilobytes (arm64 and x86_64, plus yt-dlp).
 
+## Syncing playlists between devices
+
+A desktop and a phone that each run their own server keep their own
+playlists. Sync makes them one set: an import, a deleted playlist, or a song
+added or removed on either device shows up on the other.
+
+1. On the device that stays put (usually the Mac), open **Settings → Sync**
+   and turn on **Share this device**. It shows an address such as
+   `192.168.1.23:8422` and a pairing code.
+2. On the phone, open **Settings → Sync → Sync with another device**, enter
+   that address and code, and press **Connect**.
+
+The phone then syncs every 15 seconds and right after every local change,
+whenever it can reach the Mac: the same Wi-Fi, or any network that routes to
+it, such as a Tailscale tailnet (use the Mac's tailnet address). Edits made
+while the devices are apart are merged when they meet again, and edits on
+both sides survive: a song added on the phone and another added on the Mac
+both end up in the playlist.
+
+Only playlists sync. Audio files do not: each device downloads a song the
+first time it plays it there. The listener on port 8422 answers nothing but
+sync requests that carry the pairing code; **New code** revokes the old one.
+
 ## Updating the Android app
 
 The APK has no updater, and Android never updates an app that was installed

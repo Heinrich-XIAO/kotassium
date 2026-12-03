@@ -150,6 +150,24 @@ exactly one of these lines as the message's last line:
 - UI state (playlists, cached covers) lives outside the repo in
   `~/Music/Kotassium` — never commit from there. `KOTASSIUM_LIB` overrides the
   library root; tests and `tools/demo.py` use a throwaway copy.
+- **Playlists are a CRDT; every write goes through `playlist_sync.merge`.**
+  Two devices with their own servers sync playlists (Settings → Sync): one
+  turns on **Share this device**, a second listener on `0.0.0.0:8422` that
+  answers only `POST /sync` with the pairing code as a bearer token; the
+  other stores that address and code and pushes and pulls every 15 s and
+  after each local change. `links.json` is a *view*: `playlist_sync.split`
+  writes it next to `sync.json` (deletion and removal stamps, plus "strays",
+  tracks for a playlist this replica cannot show), and `from_links` reads
+  both back. Import, delete, add and remove are `op_save` / `op_drop` /
+  `op_add` / `op_remove` deltas merged into the stored state, never direct
+  edits of `links.json`: a write that skips the merge is invisible to the
+  stamps and gets undone by the next sync. Playlists are identified by
+  `ident(url)` (a Spotify link's `?si=` share token is ignored), tracks by
+  `title|artist`. Stored covers are the original image URLs, because a
+  `/cover/<file>` path names a file in one device's cache only;
+  `cover_local()` maps them at read time. `tests/test_playlist_sync.py`
+  checks merge commutativity, associativity and idempotence on random
+  histories, so change the merge rules there first.
 - `spotify_get.py` is required by `serve_web.py` (Spotify link resolution);
   keep it if the server keeps working.
 - The Newgrounds Audio Portal is a search/download lane inside `serve_web.py`
