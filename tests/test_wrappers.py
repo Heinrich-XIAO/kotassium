@@ -406,7 +406,7 @@ class WrapperTests(unittest.TestCase):
         self.assertIn('aria-label="Dismiss up next notification"', app)
         self.assertIn("upNextGone.current = true; setUpNext(false); setUpNextDismissed(true);", app)
         self.assertIn(".toast-viewport{position:fixed;left:0;right:0;top:auto;bottom:calc(76px + 8px);z-index:150;display:flex;flex-direction:column;align-items:center;gap:8px;width:min(520px,calc(100vw - 32px));margin:0 auto;pointer-events:none}", page)
-        self.assertIn(".toast-card{position:relative;display:flex;align-items:center;gap:12px;width:fit-content;max-width:100%;min-height:48px;padding:10px 8px 10px 16px;border:0;border-radius:8px;background:#333333;color:var(--text);box-shadow:0 10px 28px #000c,0 0 0 1px #ffffff24;pointer-events:auto;animation:toast-in .2s cubic-bezier(.2,.8,.2,1) both}", page)
+        self.assertIn(".toast-card{position:relative;display:flex;align-items:center;gap:12px;width:fit-content;max-width:100%;min-height:48px;padding:10px 8px 10px 16px;border:1px solid #ffffff1a;border-radius:8px;background:#1f1f1f;color:var(--text);box-shadow:0 16px 40px #000e;pointer-events:auto;animation:toast-in .2s cubic-bezier(.2,.8,.2,1) both}", page)
         self.assertIn(".toast-success .toast-icon", page)
         self.assertIn(".toast-error .toast-icon", page)
         self.assertIn('className="toast-progress" role="progressbar"', app)
