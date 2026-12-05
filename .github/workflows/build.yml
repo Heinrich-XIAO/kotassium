@@ -82,7 +82,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: vendor/yt-dlp
-          key: yt-dlp-macos-${{ runner.arch }}-latest
+          key: yt-dlp-macos-onedir-${{ runner.arch }}-latest
 
       # Computed here rather than taken from the `version` job so the macOS
       # build starts straight away; a rolling release passes no version and
@@ -113,11 +113,6 @@ jobs:
           KOTASSIUM_URL: ${{ vars.KOTASSIUM_URL }}
           KOTASSIUM_REUSE_BUNDLE: ${{ steps.bundle.outputs.cache-hit == 'true' && '1' || '' }}
         run: |
-          mkdir -p vendor
-          if [ ! -x vendor/yt-dlp ]; then
-            curl -fL --retry 3 -o vendor/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos
-            chmod +x vendor/yt-dlp
-          fi
           ./build-macos.sh
 
       - name: Cache yt-dlp binary
@@ -125,7 +120,7 @@ jobs:
         if: ${{ steps.yt-dlp-cache.outputs.cache-hit != 'true' }}
         with:
           path: vendor/yt-dlp
-          key: yt-dlp-macos-${{ runner.arch }}-latest
+          key: yt-dlp-macos-onedir-${{ runner.arch }}-latest
 
       - name: Cache desktop-venv
         uses: actions/cache/save@v4

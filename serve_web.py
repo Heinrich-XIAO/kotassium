@@ -170,8 +170,12 @@ def find_ytdlp():
     env = os.environ.get("KOTASSIUM_YTDLP")
     if env and env != "inproc":
         return [env]
-    # Inside Kotassium.app the standalone binary ships next to the web assets.
-    for rel in (("bin", "yt-dlp"), ("yt-dlp",)):
+    # Inside Kotassium.app yt-dlp ships next to the web assets as the unpacked
+    # yt_dlp_macos.zip build. The one-file yt-dlp_macos unpacks itself into a
+    # fresh temp dir on every run, and macOS scans those new libraries each
+    # time: 16s before every download even began. A plain file is still
+    # accepted for a source checkout that drops one there.
+    for rel in (("bin", "yt-dlp", "yt-dlp_macos"), ("bin", "yt-dlp"), ("yt-dlp",)):
         p = os.path.join(BASE, *rel)
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return [p]
@@ -2327,7 +2331,22 @@ class H(BaseHTTPRequestHandler):
 
 def make_server(host="0.0.0.0", port=PORT):
     """Build (but do not start) the HTTP server. Import-safe for desktop.py."""
-    return ThreadingHTTPServer((host, port), H)
+    srv = ThreadingHTTPServer((host, port), H)
+    warm_ytdlp()
+    return srv
+
+def warm_ytdlp():
+    """Run yt-dlp once in the background at launch. After an install or an
+    update macOS scans its libraries on first use (~17s); paying that here
+    keeps it off the first song someone plays."""
+    if YTDLP and not YTDLP_INPROC:
+        def run():
+            try:
+                run_proc(YTDLP + ["--version"], timeout=120,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
 
 _local_server = None
 _local_lock = threading.Lock()

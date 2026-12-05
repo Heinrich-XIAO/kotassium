@@ -9,7 +9,10 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 VERSION="${KOTASSIUM_VERSION:-2.1.0}"
-YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+# The unpacked (onedir) build, not the one-file yt-dlp_macos: that one extracts
+# itself to a new temp dir on every run and macOS scans it each time, ~16s
+# before every download.
+YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos.zip"
 
 T0=$(date +%s)
 phase() { echo "== $1: $(( $(date +%s) - T0 ))s elapsed"; }
@@ -35,10 +38,14 @@ phase "icons"
 
 # Ship yt-dlp inside the app so a PKG install needs no Homebrew for downloads.
 mkdir -p vendor
-if [ ! -x vendor/yt-dlp ]; then
+if [ ! -x vendor/yt-dlp/yt-dlp_macos ]; then
     echo "fetching yt-dlp..."
-    curl -fL --retry 3 -o vendor/yt-dlp "$YTDLP_URL"
-    chmod +x vendor/yt-dlp
+    rm -rf vendor/yt-dlp vendor/yt-dlp.zip
+    curl -fL --retry 3 -o vendor/yt-dlp.zip "$YTDLP_URL"
+    mkdir vendor/yt-dlp
+    ditto -x -k vendor/yt-dlp.zip vendor/yt-dlp
+    rm vendor/yt-dlp.zip
+    chmod +x vendor/yt-dlp/yt-dlp_macos
 fi
 
 # py2app does not depend on our own sources - it packages the interpreter,
@@ -63,9 +70,10 @@ if [ -z "$REUSED" ]; then
 fi
 phase "the app bundle"
 
-# The server looks for BASE/bin/yt-dlp first (BASE is Contents/Resources).
-cp vendor/yt-dlp dist/Kotassium.app/Contents/Resources/bin/yt-dlp
-chmod +x dist/Kotassium.app/Contents/Resources/bin/yt-dlp
+# The server looks for BASE/bin/yt-dlp/yt-dlp_macos first (BASE is
+# Contents/Resources). A reused bundle may still hold the old one-file binary.
+rm -rf dist/Kotassium.app/Contents/Resources/bin/yt-dlp
+ditto vendor/yt-dlp dist/Kotassium.app/Contents/Resources/bin/yt-dlp
 
 # A shared-server build opens that URL on launch (desktop.py --local overrides).
 if [ -n "${KOTASSIUM_URL:-}" ]; then
