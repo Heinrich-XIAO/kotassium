@@ -406,11 +406,23 @@ class SongCacheTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_stats_count_tracks_and_bytes(self):
-        self.assertEqual(serve_web.cache_stats(), {"tracks": 3, "bytes": 50})
+        st = serve_web.cache_stats()
+        self.assertEqual((st["tracks"], st["bytes"]), (3, 50))
+
+    def test_clear_forgets_pairings_except_the_playing_track(self):
+        saved = serve_web.TRACKIDS
+        serve_web.TRACKIDS = os.path.join(self.tmp, "webstate", "trackids.json")
+        try:
+            serve_web.write_trackids({"ASGORE|Toby Fox": "aaa111", "Playing|A": "ccc333"})
+            serve_web.cache_clear(keep=["ccc333"])
+            with open(serve_web.TRACKIDS) as f:
+                self.assertEqual(json.load(f), {"Playing|A": "ccc333"})
+        finally:
+            serve_web.TRACKIDS = saved
 
     def test_clear_removes_audio_and_spares_the_rest(self):
         st = serve_web.cache_clear(keep=["ccc333"])
-        self.assertEqual(st, {"tracks": 1, "bytes": 20})
+        self.assertEqual((st["tracks"], st["bytes"]), (1, 20))
         self.assertEqual(sorted(os.listdir(self.tmp)),
                          [".yt_ddd444.webm", "ccc333.webm",
                           "ccc333_preview.webm", "notes.txt", "webstate"])

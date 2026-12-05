@@ -85,13 +85,17 @@ def cache_files():
 def cache_stats():
     files = cache_files()
     return {"tracks": sum(1 for p in files if track_name(p)),
-            "bytes": sum(os.path.getsize(p) for p in files)}
+            "bytes": sum(os.path.getsize(p) for p in files),
+            "matches": len(read_trackids())}
 
 def cache_clear(keep=()):
-    """Delete the downloaded audio. Playlists, covers and the title|artist ->
-    id pairings stay; a cleared track is fetched again the next time it plays.
+    """Delete the downloaded audio and forget which video each song was
+    matched to, so the next play picks it again with today's rank_videos.
+    Keeping the pairings brought a wrong match (a fan cover saved by an older
+    picker) straight back after a clear. Playlists and covers stay.
     `keep` names track ids to spare (the one playing right now)."""
     keep = {str(k) for k in keep or ()}
+    write_trackids({k: v for k, v in read_trackids().items() if v in keep})
     for p in cache_files():
         tid = os.path.splitext(os.path.basename(p))[0].split("_preview", 1)[0]
         if tid in keep:

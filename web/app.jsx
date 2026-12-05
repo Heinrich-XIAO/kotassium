@@ -337,13 +337,13 @@ const sizeText = (bytes) => {
 };
 
 // Downloaded audio is a cache: every track is fetched again when it next plays.
-function CacheSettings({ audioRef, toast }) {
+function CacheSettings({ audioRef, cacheRef, toast }) {
   const [stats, setStats] = useState(null);
   const [clearing, setClearing] = useState(false);
   useEffect(() => { API('/api/cache').then(setStats, () => {}); }, []);
 
   const clear = async () => {
-    if (!window.confirm('Delete every downloaded song? Playlists stay, and songs download again when you play them.')) return;
+    if (!window.confirm('Delete every downloaded song? Playlists stay, and each song is matched and downloaded again when you play it.')) return;
     // Spare the track that is playing, so clearing does not cut it off.
     const playing = decodeURIComponent((audioRef.current?.src || '').split('/lib/')[1] || '');
     const keep = playing ? [playing.replace(/\.[^.]+$/, '').replace(/_preview$/, '')] : [];
@@ -351,6 +351,10 @@ function CacheSettings({ audioRef, toast }) {
     try {
       const before = stats?.bytes || 0;
       const st = await postJSON('/api/cache/clear', { keep });
+      // The page's copy of the song -> video pairings goes too, or a stale
+      // match would skip the fresh search and download the same wrong video.
+      Object.keys(cacheRef.current).forEach((key) => { if (!keep.includes(cacheRef.current[key])) delete cacheRef.current[key]; });
+      try { localStorage.setItem('kot_ytcache', JSON.stringify(cacheRef.current)); } catch {}
       setStats(st);
       toast(`Freed ${sizeText(Math.max(0, before - st.bytes))}`);
     } catch {
@@ -360,7 +364,8 @@ function CacheSettings({ audioRef, toast }) {
     }
   };
 
-  const empty = stats && !stats.bytes;
+  // Saved matches alone are worth clearing: a wrong one outlives its file.
+  const empty = stats && !stats.bytes && !stats.matches && !Object.keys(cacheRef.current || {}).length;
   return <section className="settings-group">
     <h3 className="settings-label">Storage</h3>
     <div className="settings-card">
@@ -1813,7 +1818,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
             </div>
           </section>
           <SyncSettings status={syncStatus} setStatus={setSyncStatus} toast={toast}/>
-          <CacheSettings audioRef={audioRef} toast={toast}/>
+          <CacheSettings audioRef={audioRef} cacheRef={cacheRef} toast={toast}/>
           <p className="settings-foot">{/^v?\d/.test(versionLabel || '') ? 'Version ' : ''}<span id="appVersion">{versionLabel}</span>{versionNote ? ` · ${versionNote}` : null}</p>
           {updateState?.supported && <section className="settings-group">
             <h3 className="settings-label">Updates</h3>
