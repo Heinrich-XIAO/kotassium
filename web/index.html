@@ -654,7 +654,7 @@ body.dfs #dfsQueue{display:flex}
 #plSearch:hover{background:#ffffff1c}
 #plSearch:focus-within,#plSearch.filled{flex-basis:268px;background:#242424;border-color:#ffffff29}
 #plSearch.filled{padding:0 8px 0 12px}
-#plSearch:has(#plSearchInput:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+#plSearch:has(#plSearchInput:focus-visible){border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 #plSearch>svg{width:16px;height:16px;color:var(--text-2);flex:none}
 #plSearchInput{flex:1;min-width:0;height:100%;background:none;border:0;outline:0;color:var(--text);font:inherit;font-size:14px}
 #plSearchInput::placeholder{color:var(--text-2)}
