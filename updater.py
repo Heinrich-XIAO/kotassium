@@ -1,7 +1,7 @@
 """updater.py - self-update from GitHub Releases (macOS app bundle only).
 
 The PKG on the release page is the same artifact this installs, so the update
-path is: check the releases API, download the PKG for this architecture,
+path is: find the latest release tag, download the PKG for this architecture,
 verify it against the published SHA256SUMS, unpack it and swap the app in
 behind the scenes - one click on the download button, no further dialogs. A
 detached helper waits for the quit, moves the old bundle aside as
@@ -13,10 +13,14 @@ Only runs when frozen (inside Kotassium.app). On Linux and when running from a
 source checkout it reports `supported: false` and the UI hides the banner.
 """
 import hashlib, json, os, plistlib, platform, re, shlex, shutil, subprocess, sys
-import threading, time, urllib.request
+import threading, time, urllib.error, urllib.parse, urllib.request
 
 REPO = "Heinrich-XIAO/kotassium"
-API = "https://api.github.com/repos/%s/releases/latest" % REPO
+# github.com itself, not api.github.com: the anonymous REST API allows 60
+# requests an hour per IP address, shared with everything else on the network,
+# and running out of it showed up as "update check failed: HTTP Error 403:
+# rate limit exceeded". The release page and its downloads have no such quota.
+RELEASES = "https://github.com/%s/releases" % REPO
 UA = "Kotassium-Updater"
 SUPPORTED = sys.platform == "darwin" and bool(getattr(sys, "frozen", False))
 CHECK_EVERY = 6 * 3600
@@ -189,14 +193,48 @@ def configure_tls():
 
 def _get(url, timeout=15):
     configure_tls()
-    req = urllib.request.Request(url, headers={"User-Agent": UA,
-                                               "Accept": "application/vnd.github+json"})
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def latest_tag(timeout=15):
+    """The newest release's tag, read from where /releases/latest redirects."""
+    configure_tls()
+    req = urllib.request.Request(RELEASES + "/latest", headers={"User-Agent": UA},
+                                 method="HEAD")
+    try:
+        urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout).close()
+    except urllib.error.HTTPError as e:
+        if not 300 <= e.code < 400:
+            raise
+        loc = e.headers.get("Location") or ""
+        if "/releases/tag/" in loc:
+            return urllib.parse.unquote(loc.rsplit("/releases/tag/", 1)[1])
+    raise RuntimeError("no published release")
+
+
+def release_from_sums(tag, sums_text):
+    """A release in the shape the rest of this module reads, built from the
+    tag and its SHA256SUMS, which names every asset publish-release.sh
+    attaches (and is uploaded together with each of them)."""
+    base = "%s/download/%s/" % (RELEASES, urllib.parse.quote(tag))
+    names = [line.split()[1].lstrip("*") for line in sums_text.splitlines()
+             if len(line.split()) == 2]
+    return {"tag_name": tag, "html_url": "%s/tag/%s" % (RELEASES, urllib.parse.quote(tag)),
+            "assets": [{"name": n, "browser_download_url": base + urllib.parse.quote(n)}
+                       for n in names + ["SHA256SUMS"]]}
+
+
 def latest_release():
-    return json.loads(_get(API).decode("utf-8", "replace"))
+    tag = latest_tag()
+    sums = _get("%s/download/%s/SHA256SUMS" % (RELEASES, urllib.parse.quote(tag)))
+    return release_from_sums(tag, sums.decode("utf-8", "replace"))
 
 
 def asset_for(release, machine=None):
@@ -299,10 +337,10 @@ def download(asset, sums_asset=None, progress=None):
     want = _checksum(sums_asset, name)
     h = hashlib.sha256()
     got = 0
-    total = int(asset.get("size") or 0)
     req = urllib.request.Request(asset["browser_download_url"],
                                  headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        total = int(asset.get("size") or r.headers.get("Content-Length") or 0)
         while True:
             chunk = r.read(1 << 18)
             if not chunk:
@@ -793,8 +831,8 @@ def check_async():
     """Start a release check in the background, returning the status with
     state="checking" so the page can spin while the answer is on its way.
 
-    Never runs alongside another check (one click = one GitHub request, and
-    the anonymous quota is 60/hour) and never disturbs an install in
+    Never runs alongside another check (one click = one round of GitHub
+    requests) and never disturbs an install in
     progress: while a download is running its own state is more interesting
     than a fresh check. A swap helper that failed after the last quit wrote
     its reason to the cache; that is reported instead of checking, so the

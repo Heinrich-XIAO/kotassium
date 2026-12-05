@@ -58,6 +58,20 @@ class AssetTests(unittest.TestCase):
         rel = {"assets": [{"name": "Kotassium-2.1.0-arm64.dmg"}]}
         self.assertIsNone(updater.asset_for(rel, "arm64")[0])
 
+    def test_release_is_read_from_sha256sums_not_the_api(self):
+        # The API's 60 requests/hour per IP ran out ("HTTP Error 403: rate
+        # limit exceeded"); the checksum file lists every asset instead.
+        sums = ("05c7f3a0  Kotassium-2.3.188-arm64.pkg\n"
+                "6339ec12  Kotassium-2.3.188.apk\n")
+        rel = updater.release_from_sums("v2.3.188", sums)
+        self.assertEqual(rel["tag_name"], "v2.3.188")
+        package, sums_asset = updater.asset_for(rel, "arm64")
+        self.assertEqual(package["browser_download_url"],
+                         "https://github.com/Heinrich-XIAO/kotassium/releases/"
+                         "download/v2.3.188/Kotassium-2.3.188-arm64.pkg")
+        self.assertTrue(sums_asset["browser_download_url"].endswith("/v2.3.188/SHA256SUMS"))
+        self.assertNotIn("api.github.com", repr(rel))
+
     def test_status_shape(self):
         st = updater.status()
         for k in ("supported", "version", "available", "state", "pct"):
