@@ -387,6 +387,35 @@ class TrackIdTests(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/trackids", b"{}")[0], 400)
 
 
+class SongCacheTests(unittest.TestCase):
+    def setUp(self):
+        self._saved = serve_web.LIB
+        self.tmp = tempfile.mkdtemp(prefix="kot-cache-")
+        serve_web.LIB = self.tmp
+        for name in ("aaa111.mp3", "aaa111_preview.mp3", "bbb222.m4a",
+                     "ccc333.webm", "ccc333_preview.webm", ".yt_ddd444.webm",
+                     "notes.txt"):
+            with open(os.path.join(self.tmp, name), "wb") as f:
+                f.write(b"x" * 10)
+        os.makedirs(os.path.join(self.tmp, "webstate"))
+        with open(os.path.join(self.tmp, "webstate", "links.json"), "w") as f:
+            f.write("[]")
+
+    def tearDown(self):
+        serve_web.LIB = self._saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_stats_count_tracks_and_bytes(self):
+        self.assertEqual(serve_web.cache_stats(), {"tracks": 3, "bytes": 50})
+
+    def test_clear_removes_audio_and_spares_the_rest(self):
+        st = serve_web.cache_clear(keep=["ccc333"])
+        self.assertEqual(st, {"tracks": 1, "bytes": 20})
+        self.assertEqual(sorted(os.listdir(self.tmp)),
+                         [".yt_ddd444.webm", "ccc333.webm",
+                          "ccc333_preview.webm", "notes.txt", "webstate"])
+
+
 class ResolverTests(unittest.TestCase):
     def test_ytdlp_resolves(self):
         self.assertTrue(serve_web.YTDLP, "yt-dlp should resolve to a command")

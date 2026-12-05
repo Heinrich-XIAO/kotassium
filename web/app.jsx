@@ -330,6 +330,51 @@ function SyncSettings({ status, setStatus, toast }) {
   </section>;
 }
 
+const sizeText = (bytes) => {
+  if (bytes < 1e6) return `${Math.round(bytes / 1e3)} KB`;
+  if (bytes < 1e9) return `${Math.round(bytes / 1e6)} MB`;
+  return `${(bytes / 1e9).toFixed(1)} GB`;
+};
+
+// Downloaded audio is a cache: every track is fetched again when it next plays.
+function CacheSettings({ audioRef, toast }) {
+  const [stats, setStats] = useState(null);
+  const [clearing, setClearing] = useState(false);
+  useEffect(() => { API('/api/cache').then(setStats, () => {}); }, []);
+
+  const clear = async () => {
+    if (!window.confirm('Delete every downloaded song? Playlists stay, and songs download again when you play them.')) return;
+    // Spare the track that is playing, so clearing does not cut it off.
+    const playing = decodeURIComponent((audioRef.current?.src || '').split('/lib/')[1] || '');
+    const keep = playing ? [playing.replace(/\.[^.]+$/, '').replace(/_preview$/, '')] : [];
+    setClearing(true);
+    try {
+      const before = stats?.bytes || 0;
+      const st = await postJSON('/api/cache/clear', { keep });
+      setStats(st);
+      toast(`Freed ${sizeText(Math.max(0, before - st.bytes))}`);
+    } catch {
+      toast('could not clear the song cache');
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const empty = stats && !stats.bytes;
+  return <section className="settings-group">
+    <h3 className="settings-label">Storage</h3>
+    <div className="settings-card">
+      <div className="setting-row">
+        <div className="setting-copy">
+          <b>Song cache</b>
+          <small>{!stats ? 'Checking...' : empty ? 'No downloaded songs' : `${stats.tracks} song${stats.tracks === 1 ? '' : 's'} · ${sizeText(stats.bytes)}`}</small>
+        </div>
+        <button type="button" id="clearCacheBtn" className="setting-act" disabled={!stats || empty || clearing} onClick={clear}>{clearing ? 'Clearing...' : 'Clear'}</button>
+      </div>
+    </div>
+  </section>;
+}
+
 // A list that is one tab stop: arrows move between rows, Enter or Space plays.
 const rowKeys = (fn, onTop, isLogicalFirst = false) => (event) => {
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -1768,6 +1813,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
             </div>
           </section>
           <SyncSettings status={syncStatus} setStatus={setSyncStatus} toast={toast}/>
+          <CacheSettings audioRef={audioRef} toast={toast}/>
           <p className="settings-foot">{/^v?\d/.test(versionLabel || '') ? 'Version ' : ''}<span id="appVersion">{versionLabel}</span>{versionNote ? ` · ${versionNote}` : null}</p>
           {updateState?.supported && <section className="settings-group">
             <h3 className="settings-label">Updates</h3>

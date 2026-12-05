@@ -70,6 +70,38 @@ def track_name(path):
         return None
     return os.path.splitext(base)[0]
 
+def cache_files():
+    """Every downloaded track and preview clip in the library folder.
+
+    Dot-files are yt-dlp downloads still in flight; webstate/ is not audio."""
+    out = []
+    for f in os.listdir(LIB):
+        if not f.startswith(".") and audio_ext(f) in AUDIO_EXTS:
+            p = os.path.join(LIB, f)
+            if os.path.isfile(p):
+                out.append(p)
+    return out
+
+def cache_stats():
+    files = cache_files()
+    return {"tracks": sum(1 for p in files if track_name(p)),
+            "bytes": sum(os.path.getsize(p) for p in files)}
+
+def cache_clear(keep=()):
+    """Delete the downloaded audio. Playlists, covers and the title|artist ->
+    id pairings stay; a cleared track is fetched again the next time it plays.
+    `keep` names track ids to spare (the one playing right now)."""
+    keep = {str(k) for k in keep or ()}
+    for p in cache_files():
+        tid = os.path.splitext(os.path.basename(p))[0].split("_preview", 1)[0]
+        if tid in keep:
+            continue
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return cache_stats()
+
 # ------------------------------------------------------------------ auth
 # Off by default (the desktop app is loopback-only). Set KOTASSIUM_PASSWORD
 # when the server is exposed through a tunnel: the public URL then needs a
@@ -1792,6 +1824,12 @@ def handle_post(path, params, raw, hdr):
                     m[key] = tid
             write_trackids(m)
         return 200, "application/json", b'{"ok":true}', None, False
+    if path == "/api/cache/clear":
+        j = _sync_body(raw) or {}
+        keep = j.get("keep") if isinstance(j.get("keep"), list) else []
+        with _lock:
+            st = cache_clear(keep)
+        return _ok_json(st)
     if path == "/api/cover/cache":
         try:
             j = json.loads(raw.decode("utf-8", "replace"))
@@ -2089,6 +2127,8 @@ def handle(path, params, hdr):
         except Exception:
             m = {}
         return 200, "application/json", json.dumps(m).encode(), None, False
+    if path == "/api/cache":
+        return _ok_json(cache_stats())
     if path == "/api/library":
         out = []
         for f in sorted(os.listdir(LIB)):
