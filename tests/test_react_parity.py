@@ -107,13 +107,13 @@ class ReactParityTests(unittest.TestCase):
         app_ids = set(re.findall(r'''\bid=["']([A-Za-z][\w-]*)["']''', self.app))
         dynamic_ids = set(re.findall(r"\bid=\{[^}]*?['\"]([A-Za-z][\w-]*)['\"]", self.app))
         dynamic_control_ids = {"btns", "shufb", "prevb", "playb", "nextb", "repeatb", "prow", "curt", "prog", "progf", "tott", "volIcon", "vol", "volf", "thumbstrip", "fsBtns", "fsShuf", "fsprev", "fsPlay", "fsPlayIcon", "fsnext", "fsRepeat", "fsSeek", "fsCur", "fsProg", "fsProgf", "fsTot", "fsVol", "volIcon2", "fsVolBar", "fsVolFill"}
-        intentional_replacements = {"pbIcon", "fsPlayIcon", "repeatIcon", "fsTitle", "fsArtist", "au", "addBox", "qBrowse", "qDiv", "dl", "dllabel", "dlbar", "dlfill", "dlpct", "fsQcount"}
+        intentional_replacements = {"pbIcon", "fsPlayIcon", "repeatIcon", "fsTitle", "fsArtist", "au", "addBox", "qBrowse", "qDiv", "dl", "dllabel", "dlbar", "dlfill", "dlpct", "fsQcount", "upnext"}
         self.assertEqual(set(), original_ids - app_ids - dynamic_ids - dynamic_control_ids - intentional_replacements)
 
     def test_up_next_toast_can_be_dismissed_until_track_or_notice_changes(self):
         self.assertIn("upNextGone.current = true; setUpNext(false); setUpNextDismissed(true);", self.app)
         self.assertIn("upNextGone.current = false", self.app)
-        self.assertIn('className="toast-card toast-upnext"', self.app)
+        self.assertIn("key: 'upnext', variant: 'upnext'", self.app)
         self.assertIn("const displayNextTrack = nextTrack || (smartShuffle && currentIndex >= 0 ? queue[currentIndex] : null)", self.app)
 
     def test_replayed_tracks_reuse_the_cached_source_without_searching(self):
@@ -298,8 +298,8 @@ class ReactParityTests(unittest.TestCase):
         self.assertIn('<script src="/app.js" defer></script>', current)
 
     def test_toasts_are_individually_dismissible_and_player_gestures_remain(self):
-        self.assertIn('aria-label="Dismiss notification"', self.app)
-        self.assertIn("onClick={() => dismissToast(item.id)}", self.app)
+        self.assertIn("closeLabel: 'Dismiss notification'", self.app)
+        self.assertIn("onClose: () => dismissToast(item.id)", self.app)
         self.assertIn("setTimeout(() => dismissToast(id)", self.app)
         self.assertIn("onTouchStart={(e) => gestureStart(e, 'bar')}", self.app)
         self.assertIn("onTouchStart={(e) => gestureStart(e, 'fs')}", self.app)

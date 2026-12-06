@@ -402,14 +402,17 @@ class WrapperTests(unittest.TestCase):
     def test_up_next_uses_the_shared_dismissible_toast_style(self):
         app = read("web/app.jsx")
         page = read("web/index.html")
-        self.assertIn('className="toast-card toast-upnext"', app)
-        self.assertIn('aria-label="Dismiss up next notification"', app)
+        # Up next, downloads and messages are all cards in the one ToastStack,
+        # so they share its placement, stacking and exit motion.
+        self.assertIn("<ToastStack items={[", app)
+        self.assertIn("key: 'upnext', variant: 'upnext'", app)
+        self.assertIn("closeLabel: 'Dismiss up next notification'", app)
         self.assertIn("upNextGone.current = true; setUpNext(false); setUpNextDismissed(true);", app)
-        self.assertIn(".toast-viewport{position:fixed;left:0;right:0;top:auto;bottom:calc(76px + 8px);z-index:150;display:flex;flex-direction:column;align-items:center;gap:8px;width:min(520px,calc(100vw - 32px));margin:0 auto;pointer-events:none}", page)
-        self.assertIn(".toast-card{position:relative;display:flex;align-items:center;gap:12px;width:fit-content;max-width:100%;min-height:48px;padding:10px 8px 10px 16px;border:1px solid #ffffff1a;border-radius:8px;background:#1f1f1f;color:var(--text);box-shadow:0 16px 40px #000e;pointer-events:auto;animation:toast-in .2s cubic-bezier(.2,.8,.2,1) both}", page)
+        self.assertIn("key: 'download'", app)
+        self.assertIn('className={`toast-progress', app)
+        self.assertIn('role="progressbar"', app)
         self.assertIn(".toast-success .toast-icon", page)
         self.assertIn(".toast-error .toast-icon", page)
-        self.assertIn('className="toast-progress" role="progressbar"', app)
         self.assertNotIn("#toast{bottom:", page)
         self.assertNotIn("#dl{position:fixed;bottom:", page)
         self.assertNotIn('id="dllabel"', app)

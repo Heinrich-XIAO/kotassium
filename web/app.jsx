@@ -106,6 +106,7 @@ function Icon({ name, size = 20, children }) {
     add: <path d="M12 5v14M5 12h14" />,
     check: <path d="M20 6.35 9 17.35l-5-5" />,
     alert: <><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></>,
+    info: <><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></>,
     // the triangle needs its ink 0.75 right of centre: a box-centred play
     // glyph reads pulled towards its base, which is exactly what the old
     // -1.145 nudge made worse.
@@ -263,7 +264,7 @@ function SyncSettings({ status, setStatus, toast }) {
   const call = (path, body) => postJSON(path, body).then((st) => {
     if (st?.hub) setStatus(st);
     else toast(st?.error || 'sync failed');
-  }, () => toast('sync request failed'));
+  }, () => toast('Sync request failed'));
 
   const connect = async (event) => {
     event.preventDefault();
@@ -358,7 +359,7 @@ function CacheSettings({ audioRef, cacheRef, toast }) {
       setStats(st);
       toast(`Freed ${sizeText(Math.max(0, before - st.bytes))}`);
     } catch {
-      toast('could not clear the song cache');
+      toast('Could not clear the song cache');
     } finally {
       setClearing(false);
     }
@@ -643,11 +644,11 @@ function App() {
     const lower = text.toLowerCase();
     const variant = /could not|couldn't|failed|failure|error|unable|no source|not found/.test(lower)
       ? 'error'
-      : /added|removed|saved|finished|ready/.test(lower) ? 'success' : 'default';
+      : /added|removed|saved|downloaded|finished|ready/.test(lower) ? 'success' : text.endsWith('…') ? 'loading' : 'default';
     const existing = toastItemsRef.current.find((item) => item.message === text);
     const id = existing?.id || `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     clearTimeout(toastTimers.current.get(id));
-    const next = [{ id, message: text, variant }, ...toastItemsRef.current.filter((item) => item.id !== id)].slice(0, 4);
+    const next = [{ id, message: text, variant }, ...toastItemsRef.current.filter((item) => item.id !== id)].slice(0, 3);
     toastItemsRef.current.forEach((item) => {
       if (!next.some((current) => current.id === item.id)) {
         clearTimeout(toastTimers.current.get(item.id));
@@ -656,7 +657,7 @@ function App() {
     });
     toastItemsRef.current = next;
     setToastItems(next);
-    const timer = setTimeout(() => dismissToast(id), variant === 'error' ? 5200 : 4000);
+    const timer = setTimeout(() => dismissToast(id), variant === 'error' ? 8000 : 4000);
     toastTimers.current.set(id, timer);
   }, [dismissToast]);
   // Playback bar: a Spotify-style add-to-playlist control. The button's green
@@ -855,7 +856,9 @@ function App() {
       // of searching again and perhaps picking a different video.
       if (!cached) rememberId(cacheKey, candidate.id);
     } catch (error) {
-      if (epoch !== playbackEpoch.current) return;
+      // AbortError: a newer load replaced this one (the preview -> full-track
+      // swap does that), so the source is fine and whoever loaded owns playback.
+      if (epoch !== playbackEpoch.current || error?.name === 'AbortError') return;
       if (candidateIndex + 1 < candidates.length) return startResolvedTrack(track, candidates, candidateIndex + 1, cacheKey, false, epoch);
       if (cached) {
         rememberId(cacheKey, '');
@@ -958,14 +961,14 @@ function App() {
       const seen = new Set(queue.map(trackKey));
       const fresh = additions.filter((track) => !seen.has(trackKey(track)) && seen.add(trackKey(track)));
       if (fresh.length) {
-        toast(`smart shuffle: +${fresh.length} tracks`);
+        toast(`Smart shuffle added ${fresh.length} ${fresh.length === 1 ? 'song' : 'songs'}`);
         const first = queue.length;
         const order = [first, ...shuffledExcept(fresh.length, 0).map((index) => first + index)];
         playIndex(first, [...queue, ...fresh], playingPlaylist, false, order);
         return true;
       }
-      toast(response.error ? 'smart shuffle: nothing like this song' : 'smart shuffle: nothing new');
-    } catch { toast('smart shuffle failed'); }
+      toast(response.error ? 'Smart shuffle found nothing like this song' : 'Smart shuffle found nothing new');
+    } catch { toast('Smart shuffle failed'); }
     finally { smartLoadingRef.current = false; }
     return false;
   }, [queue, currentIndex, toast, playingPlaylist, playIndex]);
@@ -991,7 +994,7 @@ function App() {
     const nextMode = (shuffleMode + 1) % 3;
     setShuffleMode(nextMode);
     try { localStorage.setItem('kot_shuf', String(nextMode)); } catch {}
-    if (nextMode === 2) { toast('smart shuffle: adds songs like this one when the queue runs out'); return; }
+    if (nextMode === 2) { toast('Smart shuffle on: adds similar songs when the queue runs out'); return; }
     const nextShuffle = nextMode === 1;
     warmedPlaylists.current.clear();
     prefetchJobsRef.current.clear();
@@ -1072,7 +1075,7 @@ function App() {
     const items = (tracks || []).filter((t) => t && t.t);
     if (!items.length) return;
     bgQueueRef.current.push(...items);
-    toast(`background download queued: ${items.length} tracks${name ? ` from ${name}` : ''}`);
+    toast(`Downloading ${items.length} ${items.length === 1 ? 'song' : 'songs'}${name ? ` from ${name}` : ''}`);
     if (bgRunningRef.current) return;
     bgRunningRef.current = true;
     const fetchOne = async (track) => {
@@ -1117,7 +1120,7 @@ function App() {
       } finally {
         bgRunningRef.current = false;
       }
-      toast(failed ? `background download: ${saved} saved, ${failed} failed` : `background download finished: ${saved} tracks saved`);
+      toast(failed ? `Downloaded ${saved}, ${failed} failed` : `Downloaded ${saved} ${saved === 1 ? 'song' : 'songs'}`);
     })();
   }, [findCandidates, rememberId, runDownload, toast]);
 
@@ -1419,20 +1422,20 @@ function App() {
   const addLink = useCallback(async () => {
     const url = linkValue.trim(); if (!url) return;
     setBusy(true);
-    const resolving = setInterval(() => toast('resolving link...'), 2500);
-    toast('resolving Spotify link...');
+    const resolving = setInterval(() => toast('Opening Spotify link…'), 2500);
+    toast('Opening Spotify link…');
     try {
       const j = await API(`/api/spot/resolve?url=${encodeURIComponent(url)}`);
       if (j.error) throw new Error(j.error_description || j.error);
       setLinkValue(''); setLinkOpen(false);
       const updated = await loadLinks();
-      toast(`saved: ${j.name || 'link'} - ${(j.tracks || []).length} tracks`);
+      toast(`Added ${j.name || 'playlist'} · ${(j.tracks || []).length} songs`);
       if (bgDownload) startBackgroundDownload(j.tracks || [], j.name || '');
       const ix = updated.findIndex((p) => p.url === url || p.name === j.name);
       if (ix >= 0) await loadPlaylist(ix, false, updated);
-    } catch (error) { toast(`could not open: ${error.message || 'network error'}`); }
+    } catch (error) { toast(`Could not open link: ${error.message || 'network error'}`); }
     finally {
-      toastItemsRef.current.filter((item) => item.message.startsWith('resolving')).forEach((item) => dismissToast(item.id));
+      toastItemsRef.current.filter((item) => item.message.startsWith('Opening Spotify link')).forEach((item) => dismissToast(item.id));
       clearInterval(resolving); setBusy(false);
     }
   }, [bgDownload, dismissToast, linkValue, loadLinks, loadPlaylist, startBackgroundDownload, toast]);
@@ -1697,8 +1700,8 @@ function App() {
     const count = a[0] !== b[0] || a[1] !== b[1] ? 1 : Math.max(1, b[2] - a[2]);
     return `${count} version${count === 1 ? '' : 's'} forward`;
   }, []);
-  const checkUpdate = useCallback(async () => { updateCheckManual.current = true; clearTimeout(updateStatusTimer.current); setUpdateBusy(true); setUpdateMessage('Checking for updates…'); try { const st = await postJSON('/api/update/check', {}); setUpdateState(st); if (st.state === 'checking') setUpdateMessage('Checking for updates…'); else if (st.error || st.state === 'error') { updateCheckManual.current = false; setUpdateMessage(st.error || 'update failed'); } else if (st.available) { updateCheckManual.current = false; setUpdateMessage(`Kotassium ${st.latest || 'A Kotassium update'} is available (${updateStepsText(st.version, st.latest)})${st.can_install === false ? ' — move it to Applications to update' : ''}`); } else { updateCheckManual.current = false; setUpdateMessage(`Kotassium ${st.version || ''} is up to date`); updateStatusTimer.current = setTimeout(() => setUpdateMessage(''), 4000); } } catch { updateCheckManual.current = false; setUpdateMessage('could not check for updates'); clearTimeout(updateStatusTimer.current); updateStatusTimer.current = setTimeout(() => setUpdateMessage((message) => message === 'could not check for updates' ? '' : message), 4000); toast('could not check for updates'); } finally { setUpdateBusy(false); } }, [toast]);
-  const startUpdate = useCallback(async () => { setUpdateBusy(true); try { const started = await postJSON('/api/update', {}); const st = await pollUpdate(); if (st?.state === 'installing' || st?.state === 'downloading') setUpdateMessage(st.state === 'downloading' ? `downloading update ${Math.round(st.pct || 0)}%` : 'installing update…'); else { const why = started?.error || st?.error; if (why) { setUpdateMessage(why); toast(why); } } } catch { toast('could not start the update'); } finally { setUpdateBusy(false); } }, [pollUpdate, toast]);
+  const checkUpdate = useCallback(async () => { updateCheckManual.current = true; clearTimeout(updateStatusTimer.current); setUpdateBusy(true); setUpdateMessage('Checking for updates…'); try { const st = await postJSON('/api/update/check', {}); setUpdateState(st); if (st.state === 'checking') setUpdateMessage('Checking for updates…'); else if (st.error || st.state === 'error') { updateCheckManual.current = false; setUpdateMessage(st.error || 'update failed'); } else if (st.available) { updateCheckManual.current = false; setUpdateMessage(`Kotassium ${st.latest || 'A Kotassium update'} is available (${updateStepsText(st.version, st.latest)})${st.can_install === false ? ' — move it to Applications to update' : ''}`); } else { updateCheckManual.current = false; setUpdateMessage(`Kotassium ${st.version || ''} is up to date`); updateStatusTimer.current = setTimeout(() => setUpdateMessage(''), 4000); } } catch { updateCheckManual.current = false; setUpdateMessage('could not check for updates'); clearTimeout(updateStatusTimer.current); updateStatusTimer.current = setTimeout(() => setUpdateMessage((message) => message === 'could not check for updates' ? '' : message), 4000); toast('Could not check for updates'); } finally { setUpdateBusy(false); } }, [toast]);
+  const startUpdate = useCallback(async () => { setUpdateBusy(true); try { const started = await postJSON('/api/update', {}); const st = await pollUpdate(); if (st?.state === 'installing' || st?.state === 'downloading') setUpdateMessage(st.state === 'downloading' ? `downloading update ${Math.round(st.pct || 0)}%` : 'installing update…'); else { const why = started?.error || st?.error; if (why) { setUpdateMessage(why); toast(why); } } } catch { toast('Could not start the update'); } finally { setUpdateBusy(false); } }, [pollUpdate, toast]);
 
   const imageStyle = (url, name) => ({ background: url ? resolveCover(url) : gradient(name) });
   // One song count everywhere a playlist is named: a partial import says how far it got.
@@ -1823,7 +1826,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
           {updateState?.supported && <section className="settings-group">
             <h3 className="settings-label">Updates</h3>
             <div className="settings-card">
-              <div className="setting-row"><div className="setting-copy"><b>Restore previous version</b><small>{updateState.rollback_available ? 'Reinstall the version saved before the last update — the app closes and reopens' : 'No earlier version is saved on this Mac'}</small></div><button id="rollbackBtn" className="setting-act" disabled={!updateState.rollback_available} onClick={async () => { if (!window.confirm('Restore the previous Kotassium version? The app will close and reopen.')) return; try { await postJSON('/api/update/rollback', {}); } catch { toast('could not start rollback'); } }}>Restore</button></div>
+              <div className="setting-row"><div className="setting-copy"><b>Restore previous version</b><small>{updateState.rollback_available ? 'Reinstall the version saved before the last update — the app closes and reopens' : 'No earlier version is saved on this Mac'}</small></div><button id="rollbackBtn" className="setting-act" disabled={!updateState.rollback_available} onClick={async () => { if (!window.confirm('Restore the previous Kotassium version? The app will close and reopen.')) return; try { await postJSON('/api/update/rollback', {}); } catch { toast('Could not start rollback'); } }}>Restore</button></div>
             </div>
           </section>}
         </div>
@@ -1839,23 +1842,26 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
     <footer id="bar" className={currentTrack ? '' : 'idle'} onTouchStart={(e) => gestureStart(e, 'bar')} onTouchMove={(e) => gestureMove(e, 'bar')} onTouchEnd={(e) => gestureEnd(e, 'bar')} onTouchCancel={(e) => gestureEnd(e, 'bar')} onClickCapture={suppressGestureClick}><div className="barfull" style={{ display: 'contents' }}><div id="nowp"><button id="nowc" onClick={narrow ? mobileOpen : toggleDesktop} data-tooltip="Open player" aria-label="Open player" style={{ background: currentTrack ? coverBackground(currentTrack.cover, currentTrack.t) : '#282828' }} onMouseEnter={() => warmCover(currentTrack?.cover)} /><div id="nowt" onClick={narrow ? mobileOpen : undefined}><b>{currentTrack?.t || 'Nothing playing'}</b><small>{currentTrack ? currentTrack.a : links.length ? 'Pick a playlist' : ''}</small></div>{currentTrack && <div className="nowsave-wrap"><button id="nowsave" className={inCurrentPlaylist ? 'on' : ''} onClick={toggleSaveMenu} aria-label={inCurrentPlaylist ? 'Saved' : 'Add to playlist'} aria-expanded={saveOpen} data-tooltip={inCurrentPlaylist ? 'Saved' : 'Add to playlist'}><Icon name={inCurrentPlaylist ? 'check' : 'add'} size={16}/></button>{saveOpen && <div className="save-menu" role="dialog" aria-modal="true" aria-label="Add to playlist"><div className="save-head"><b>Add to playlist</b><button className="save-close" onClick={() => setSaveOpen(false)} aria-label="Close"><Icon name="close" size={16}/></button></div><div className="save-list">{links.length ? links.map((l) => { const inIt = !!(saveContains && saveContains[l.url || l.name]); return <button key={l.url || l.name} className={`save-row ${inIt ? 'in' : ''}`} onClick={() => togglePlaylistMembership(l)} aria-pressed={inIt}><span className="save-name">{l.name || '?'}</span><span className="save-mark"><Icon name={inIt ? 'check' : 'add'} size={16}/></span></button>; }) : <div className="save-empty"><p>No playlists yet</p><button className="pill-cta" onClick={() => { setSaveOpen(false); setLinkOpen(true); }}><Icon name="add" size={20}/>Add a Spotify link</button></div>}</div></div>}</div>}</div><div id="ctr">{controls()}{progress()}</div><div id="rside">{volumeRow()}<button id="dfsBtn" disabled={!currentTrack} className={`aicon desktop-fullscreen ${desktopPlayer ? 'is-open' : ''}`} onClick={toggleDesktop} data-tooltip={desktopPlayer ? 'Exit full screen' : 'Full screen'} aria-label={desktopPlayer ? 'Exit full screen' : 'Full screen'}><Icon name={desktopPlayer ? 'exitFullscreen' : 'fullscreen'}/></button></div></div></footer>
     <div id="fs" className={mobilePlayer ? 'on' : ''} role="dialog" aria-modal={mobilePlayer ? true : undefined} aria-label="Now playing" onTouchStart={(e) => gestureStart(e, 'fs')} onTouchMove={(e) => gestureMove(e, 'fs')} onTouchEnd={(e) => gestureEnd(e, 'fs')} onTouchCancel={(e) => gestureEnd(e, 'fs')} onClickCapture={suppressGestureClick}><div id="fsHead"><button id="fsGrip" onClick={mobileClose} aria-label="Close player"><Icon name="chevronDown" size={24}/></button><span id="fsPl">{playingPlaylist || 'Now playing'}</span><span className="fsHeadEnd" aria-hidden="true"/></div><div id="fsArt" style={{ background: currentTrack ? coverBackground(currentTrack.cover, currentTrack.t) : '#282828' }} onMouseEnter={() => warmCover(currentTrack?.cover)}/><div id="fsTxt"><b>{currentTrack?.t || 'Nothing playing'}</b><small>{currentTrack?.a || 'Pick a playlist'}</small></div><div id="fsQueue" style={{ display: upcoming.length ? '' : 'none' }}><div id="fsQhead"><b>Up next</b></div><div id="fsQrows">{mobilePlayer && upcoming.map((i, n) => <div className="fsQrow" key={`${trackKey(queue[i])}-${i}`} role="button" tabIndex={n === 0 ? 0 : -1} aria-label={`Play ${queue[i]?.t || ''}`} onClick={() => playIndex(i)} onKeyDown={rowKeys(() => playIndex(i))}><span className="fsQn">{n + 1}</span><span className="fsQcov" style={{ background: coverBackground(queue[i]?.cover, queue[i]?.t) }}/><span className="fsQt"><b>{queue[i]?.t}</b><small>{queue[i]?.a}</small></span><span className="fsQtime">{fmt(queue[i]?.ms)}</span></div>)}</div></div><div id="fsIsland">{progress(true)}{controls(true)}{volumeRow(true)}</div></div>
     {desktopPlayer && <div id="dfs" role="dialog" aria-modal="true" aria-label="Now playing" className={`open ${desktopIdle ? 'idle' : ''}`} onMouseMove={() => setDesktopIdle(false)}><div id="dfsMain"><div id="dfsTop"><span id="dfsTopTitle">{playingPlaylist || 'Now playing'}</span><button id="dfsExit" onClick={() => setDesktopPlayer(false)} data-tooltip="Exit full screen" aria-label="Exit full screen"><Icon name="exitFullscreen" size={20}/></button></div><div id="dfsArt" style={{ background: currentTrack ? coverBackground(currentTrack.cover, currentTrack.t) : '#282828' }}/><div id="dfsInfo"><b id="dfsTitle">{currentTrack?.t || 'Nothing playing'}</b><small id="dfsArtist">{currentTrack?.a || 'Pick a playlist'}</small></div></div><div id="dfsQueue" style={{ display: queue.length ? '' : 'none' }}><div id="dfsQhead"><b>Queue</b><span id="dfsQcount">{queue.length} {queue.length === 1 ? 'track' : 'tracks'}</span></div><div id="dfsQrows">{currentTrack ? <><div className="dfsQsect">Now Playing</div><QueueRow track={currentTrack} active onClick={() => playIndex(currentIndex)} />{upcoming.length > 0 && <div className="dfsQsect">Next Up</div>}{upcoming.map((i) => <QueueRow key={`${trackKey(queue[i])}-${i}`} track={queue[i]} onClick={() => playIndex(i)}/>)}</> : queue.map((track, index) => <QueueRow key={`${trackKey(track)}-${index}`} track={track} onClick={() => playIndex(index)}/>)}</div></div></div>}
-    <div id="toast" className="toast-viewport" aria-label="Notifications" aria-live="polite">
-      {download && <div className="toast-card toast-download" role="status">
-        <span className="toast-icon" aria-hidden="true"><i className="toast-spinner"/></span>
-        <div className="toast-body"><b>{download.status === 'done' ? 'Download ready' : download.status === 'queued' ? 'Starting download' : 'Downloading'}</b><span>{download.label || 'Track'}</span><div className="toast-progress" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(download.pct)}><i style={{ width: `${download.pct}%` }}/></div></div>
-        <small className="toast-percent">{Math.round(download.pct)}%</small>
-      </div>}
-      {(upNext || (smartShuffleSearching && currentTrack)) && currentTrack && !desktopPlayer && !upNextDismissed && <div id="upnext" className="toast-card toast-upnext" role="status">
-        <span className="toast-icon toast-upnext-icon" aria-hidden="true">♫</span>
-        <div className="toast-body"><b>Up next</b><span>{smartShuffleSearching ? 'Smart shuffle is finding songs…' : `${displayNextTrack?.t || ''}${displayNextTrack?.a ? ` · ${displayNextTrack.a}` : ''}`}</span></div>
-        <button className="toast-close" type="button" aria-label="Dismiss up next notification" onClick={() => { upNextGone.current = true; setUpNext(false); setUpNextDismissed(true); }}><Icon name="close" size={16}/></button>
-      </div>}
-      {toastItems.map((item) => <div key={item.id} className={`toast-card toast-${item.variant}`} role={item.variant === 'error' ? 'alert' : 'status'}>
-        {item.variant !== 'default' && <span className="toast-icon" aria-hidden="true"><Icon name={item.variant === 'success' ? 'check' : 'alert'} size={16}/></span>}
-        <p className="toast-message">{item.message}</p>
-        <button className="toast-close" type="button" aria-label="Dismiss notification" onClick={() => dismissToast(item.id)}><Icon name="close" size={16}/></button>
-      </div>)}
-    </div><audio ref={audioRef} preload="auto" />
+    <ToastStack items={[
+      ...toastItems.map((item) => ({
+        key: item.id, variant: item.variant, role: item.variant === 'error' ? 'alert' : 'status',
+        icon: item.variant === 'loading' ? <i className="toast-spinner"/> : <Icon name={item.variant === 'success' ? 'check' : item.variant === 'error' ? 'alert' : 'info'} size={18}/>,
+        body: <p className="toast-message">{item.message}</p>,
+        onClose: () => dismissToast(item.id), closeLabel: 'Dismiss notification',
+      })),
+      ...((upNext || (smartShuffleSearching && currentTrack)) && currentTrack && !desktopPlayer && !upNextDismissed ? [{
+        key: 'upnext', variant: 'upnext', role: 'status', icon: <Icon name="next" size={16}/>,
+        body: <div className="toast-body"><small className="toast-eyebrow">Up next</small>{smartShuffleSearching ? <b>Smart shuffle is finding songs…</b> : <b className="toast-track">{displayNextTrack?.t || ''}{displayNextTrack?.a && <span> · {displayNextTrack.a}</span>}</b>}</div>,
+        onClose: () => { upNextGone.current = true; setUpNext(false); setUpNextDismissed(true); }, closeLabel: 'Dismiss up next notification',
+      }] : []),
+      ...(download ? [{
+        key: 'download', variant: download.status === 'done' ? 'success' : 'download', role: 'status',
+        icon: download.status === 'done' ? <Icon name="check" size={18}/> : <Download size={18} strokeWidth={2} aria-hidden="true"/>,
+        body: <div className="toast-body"><div className="toast-title"><b>{download.status === 'done' ? 'Download ready' : download.status === 'queued' ? 'Starting download' : download.pct >= 100 ? 'Finishing…' : 'Downloading'}</b>{download.pct > 0 && download.pct < 100 && <small className="toast-percent">{Math.round(download.pct)}%</small>}</div><span>{download.label || 'Track'}</span></div>,
+        footer: <div className={`toast-progress${download.pct > 0 && (download.pct < 100 || download.status === 'done') ? '' : ' waiting'}`} role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(download.pct)}><i style={{ width: `${download.pct}%` }}/></div>,
+      }] : []),
+    ]}/>
+    <audio ref={audioRef} preload="auto" />
 
   </>;
 }
@@ -1864,6 +1870,65 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
 // the pill keeps one width whichever state it is in.
 function PillFace({ icon, label, labels }) { return <><span className="pill-now"><Icon name={icon} size={24}/><span className="pill-label">{label}</span></span><span className="pill-size" aria-hidden="true">{labels.map((l) => <span key={l}>{l}</span>)}</span></>; }
 function QueueRow({ track, active = false, onClick }) { return <div className={`dfsQrow ${active ? 'cur' : ''}`} role="button" tabIndex={active ? 0 : -1} aria-label={`Play ${track?.t || ''}`} onClick={onClick} onKeyDown={rowKeys(onClick)}><span className="dfsQcov" style={{ background: track?.cover ? escStyle(track.cover) : gradient(track?.t) }}/><span className="dfsQt"><b>{track?.t}</b><small>{track?.a}</small></span></div>; }
+
+// Toasts stack like Sonner: the newest sits nearest the anchor edge, the next
+// two peek out behind it at the front card's height, and hovering, focusing or
+// tapping the stack fans every card out at its own measured height. A card that
+// leaves keeps its last render for the length of its exit animation.
+const TOAST_GAP = 8, TOAST_PEEK = 12, TOAST_VISIBLE = 3, TOAST_EXIT_MS = 180;
+function ToastStack({ items }) {
+  const [expanded, setExpanded] = useState(false);
+  const [heights, setHeights] = useState({});
+  const [leaving, setLeaving] = useState([]);
+  const rows = useRef(new Map());
+  const shown = useRef([]);
+  const previous = useRef([]);
+  useLayoutEffect(() => {
+    const keys = new Set(items.map((item) => item.key));
+    const gone = previous.current.filter((entry) => !keys.has(entry.item.key));
+    previous.current = shown.current;
+    if (!gone.length) return;
+    setLeaving((list) => [...list.filter((entry) => !keys.has(entry.item.key)), ...gone]);
+    setTimeout(() => setLeaving((list) => list.filter((entry) => !gone.includes(entry))), TOAST_EXIT_MS);
+  }); // every render: hovering moves cards without changing `items`, and a leaving card must start where it was drawn
+  useLayoutEffect(() => {
+    const next = {};
+    rows.current.forEach((el, key) => { next[key] = el.offsetHeight + 2; });
+    if (Object.keys(next).some((key) => next[key] !== heights[key]) || Object.keys(next).length !== Object.keys(heights).length) setHeights(next);
+  });
+  useEffect(() => { if (!items.length) setExpanded(false); }, [items.length]);
+  const front = heights[items[0]?.key] || 54;
+  let offset = 0;
+  const placed = items.map((item, index) => {
+    const y = expanded ? offset : index * TOAST_PEEK;
+    offset += (heights[item.key] || front) + TOAST_GAP;
+    return { item, index, y };
+  });
+  shown.current = placed;
+  const tall = expanded ? Math.max(0, offset - TOAST_GAP) : front + Math.min(items.length - 1, TOAST_VISIBLE - 1) * TOAST_PEEK;
+  const card = ({ item, index, y }, exiting) => {
+    const behind = !expanded && index > 0;
+    const scale = behind ? 1 - index * 0.05 : 1;
+    return <div key={item.key} className={`toast-card toast-${item.variant}${behind ? ' toast-behind' : ''}${exiting ? ' toast-leaving' : ''}`} role={item.role} aria-hidden={exiting || undefined} data-depth={behind ? Math.min(index, TOAST_VISIBLE) : undefined}
+      style={{ '--y': `${y}px`, '--s': scale, zIndex: 50 - index, height: behind ? front : heights[item.key] || 'auto', opacity: index >= TOAST_VISIBLE && !expanded ? 0 : undefined }}>
+      <div className="toast-inner" ref={(el) => { if (el && !exiting) rows.current.set(item.key, el); else if (!exiting) rows.current.delete(item.key); }}>
+        <div className="toast-row">
+          <span className="toast-icon" aria-hidden="true">{item.icon}</span>
+          {item.body}
+          {item.onClose && <button className="toast-close" type="button" aria-label={item.closeLabel} tabIndex={behind ? -1 : 0} onClick={(event) => { event.stopPropagation(); item.onClose(); }}><Icon name="close" size={14}/></button>}
+        </div>
+        {item.footer}
+      </div>
+    </div>;
+  };
+  return <section id="toast" className={`toast-viewport${expanded ? ' expanded' : ''}`} aria-label="Notifications" aria-live="polite" style={{ height: items.length ? tall : 0 }}
+    onMouseEnter={() => setExpanded(true)} onMouseLeave={() => setExpanded(false)}
+    onFocus={() => setExpanded(true)} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setExpanded(false); }}
+    onClick={() => { if (window.matchMedia('(hover: none)').matches) setExpanded((value) => !value); }}>
+    {placed.map((entry) => card(entry, false))}
+    {leaving.map((entry) => card(entry, true))}
+  </section>;
+}
 
 class AppBoundary extends React.Component {
   constructor(props) { super(props); this.state = { failed: false, rollbackError: '' }; }
