@@ -1848,6 +1848,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
         icon: item.variant === 'loading' ? <i className="toast-spinner"/> : <Icon name={item.variant === 'success' ? 'check' : item.variant === 'error' ? 'alert' : 'info'} size={18}/>,
         body: <p className="toast-message">{item.message}</p>,
         onClose: () => dismissToast(item.id), closeLabel: 'Dismiss notification',
+        onTap: item.variant === 'error' ? () => copyText(item.message) : undefined,
       })),
       ...((upNext || (smartShuffleSearching && currentTrack)) && currentTrack && !desktopPlayer && !upNextDismissed ? [{
         key: 'upnext', variant: 'upnext', role: 'status', icon: <Icon name="next" size={16}/>,
@@ -1876,8 +1877,29 @@ function QueueRow({ track, active = false, onClick }) { return <div className={`
 // tapping the stack fans every card out at its own measured height. A card that
 // leaves keeps its last render for the length of its exit animation.
 const TOAST_GAP = 8, TOAST_PEEK = 12, TOAST_VISIBLE = 3, TOAST_EXIT_MS = 180;
+// The async Clipboard API exists only in a secure context, and an Android
+// WebView pointed at a LAN address is not one, so fall back to execCommand
+// while the tap's user activation is still live.
+function copyText(text) {
+  const legacy = () => {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    area.remove();
+    return ok;
+  };
+  if (window.isSecureContext && navigator.clipboard?.writeText) return navigator.clipboard.writeText(text).then(() => true, legacy);
+  return Promise.resolve(legacy());
+}
 function ToastStack({ items }) {
   const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState('');
+  const copiedTimer = useRef(0);
   const [heights, setHeights] = useState({});
   const [leaving, setLeaving] = useState([]);
   const rows = useRef(new Map());
@@ -1909,12 +1931,25 @@ function ToastStack({ items }) {
   const card = ({ item, index, y }, exiting) => {
     const behind = !expanded && index > 0;
     const scale = behind ? 1 - index * 0.05 : 1;
-    return <div key={item.key} className={`toast-card toast-${item.variant}${behind ? ' toast-behind' : ''}${exiting ? ' toast-leaving' : ''}`} role={item.role} aria-hidden={exiting || undefined} data-depth={behind ? Math.min(index, TOAST_VISIBLE) : undefined}
-      style={{ '--y': `${y}px`, '--s': scale, zIndex: 50 - index, height: behind ? front : heights[item.key] || 'auto', opacity: index >= TOAST_VISIBLE && !expanded ? 0 : undefined }}>
+    const isCopied = copied === item.key;
+    // A peeking card leaves the tap to the stack, which fans the deck out.
+    const tap = item.onTap && !behind && !exiting ? (event) => {
+      event.stopPropagation();
+      Promise.resolve(item.onTap()).then((ok) => {
+        if (!ok) return;
+        clearTimeout(copiedTimer.current);
+        setCopied(item.key);
+        copiedTimer.current = setTimeout(() => setCopied(''), 1600);
+      });
+    } : undefined;
+    return <div key={item.key} className={`toast-card toast-${item.variant}${behind ? ' toast-behind' : ''}${exiting ? ' toast-leaving' : ''}${tap ? ' toast-tappable' : ''}${isCopied ? ' toast-copied' : ''}`} role={item.role} aria-hidden={exiting || undefined} data-depth={behind ? Math.min(index, TOAST_VISIBLE) : undefined}
+      style={{ '--y': `${y}px`, '--s': scale, zIndex: 50 - index, height: behind ? front : heights[item.key] || 'auto', opacity: index >= TOAST_VISIBLE && !expanded ? 0 : undefined }}
+      onClick={tap}>
       <div className="toast-inner" ref={(el) => { if (el && !exiting) rows.current.set(item.key, el); else if (!exiting) rows.current.delete(item.key); }}>
         <div className="toast-row">
-          <span className="toast-icon" aria-hidden="true">{item.icon}</span>
+          <span className="toast-icon" aria-hidden="true">{isCopied ? <Icon name="check" size={18}/> : item.icon}</span>
           {item.body}
+          {isCopied && <span className="sr-only">Copied to clipboard</span>}
           {item.onClose && <button className="toast-close" type="button" aria-label={item.closeLabel} tabIndex={behind ? -1 : 0} onClick={(event) => { event.stopPropagation(); item.onClose(); }}><Icon name="close" size={14}/></button>}
         </div>
         {item.footer}
