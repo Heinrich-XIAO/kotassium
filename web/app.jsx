@@ -782,8 +782,16 @@ function App() {
     return repeat === 1 && !smartShuffle ? 0 : -1;
   }, [queue, currentIndex, shuffle, smartShuffle, shuffleOrder, shufflePos, repeat]);
 
+  // One toast, one owner: each visible download takes a fresh token, and only
+  // the newest token may write the toast or clear it. Picking another song
+  // while one is still downloading used to leave both poll loops writing the
+  // same state, so the toast flipped between the two every 400ms.
+  const downloadOwner = useRef(0);
   const downloadId = useCallback(async (id, label = '', quiet = false) => {
-    if (!quiet) { setDownload({ label, pct: 0, status: 'queued' }); setBusy(true); }
+    const token = quiet ? 0 : ++downloadOwner.current;
+    const show = (state) => { if (!quiet && token === downloadOwner.current) setDownload(state); };
+    show({ label, pct: 0, status: 'queued' });
+    if (!quiet) setBusy(true);
     try {
       const start = await API(`/api/ytdl?id=${encodeURIComponent(id)}`);
       if (start.error) throw new Error(start.error);
@@ -792,13 +800,13 @@ function App() {
       while (true) {
         const status = await API(`/api/job?id=${encodeURIComponent(start.job)}`);
         if (status.error) throw new Error(status.error);
-        if (!quiet) setDownload({ label: label || status.label, pct: status.pct || 0, status: status.status });
+        show({ label: label || status.label, pct: status.pct || 0, status: status.status });
         if (status.status === 'done') return { file: status.file };
         if (status.status === 'error') throw new Error(status.error || 'Download failed');
         await new Promise((resolve) => setTimeout(resolve, 400));
       }
     } finally {
-      if (!quiet) { setBusy(false); setDownload(null); }
+      if (!quiet && token === downloadOwner.current) { setBusy(false); setDownload(null); }
     }
   }, []);
 
