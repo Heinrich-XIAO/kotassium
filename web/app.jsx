@@ -413,11 +413,13 @@ function SeekBar({ audioRef, duration, handlers, full, decor }) {
     audio.addEventListener('timeupdate', onTime);
     audio.addEventListener('seeked', onTime);
     audio.addEventListener('loadstart', onReset);
+    audio.addEventListener('emptied', onReset);
     onTime();
     return () => {
       audio.removeEventListener('timeupdate', onTime);
       audio.removeEventListener('seeked', onTime);
       audio.removeEventListener('loadstart', onReset);
+      audio.removeEventListener('emptied', onReset);
     };
   }, [audioRef]);
   return <div className={full ? 'fs-seek' : ''} id={full ? 'fsSeek' : 'prow'}><span className="ptime" id={full ? 'fsCur' : 'curt'}>{secs(pos)}</span><div className={full ? 'fs-progress' : ''} id={full ? 'fsProg' : 'prog'} {...(decor ? { 'aria-hidden': true } : handlers)} role={decor ? undefined : 'slider'} tabIndex={duration && !decor ? 0 : -1} aria-label="Seek" aria-valuemin={0} aria-valuemax={Math.round(duration || 0)} aria-valuenow={Math.round(pos)} aria-valuetext={`${secs(pos)} of ${secs(duration)}`} onKeyDown={(event) => {
@@ -833,7 +835,7 @@ function App() {
     const ng = await API(`/api/search?src=newgrounds&q=${encodeURIComponent(q)}&t=${encodeURIComponent(track.t || '')}&a=${encodeURIComponent(track.a || '')}`);
     const newgrounds = (ng.results || []).filter((r) => r.source === 'newgrounds').slice(0, 6);
     if (newgrounds.length) return newgrounds;
-    const soundcloud = await API(`/api/search?src=soundcloud&q=${encodeURIComponent(q)}`);
+    const soundcloud = await API(`/api/search?src=soundcloud&pick=1&q=${encodeURIComponent(q)}&t=${encodeURIComponent(track.t || '')}&a=${encodeURIComponent(track.a || '')}&d=${target}`);
     return (soundcloud.results || []).filter((r) => r.source === 'soundcloud').slice(0, 6);
   }, []);
 
@@ -851,10 +853,6 @@ function App() {
       setActualDuration(0);
       audio.src = `/lib/${encodeURIComponent(result.file)}`;
       await audio.play();
-      // The id that just started playing is the one whose file is on disk, so
-      // the next play (and every other device) can go straight to it instead
-      // of searching again and perhaps picking a different video.
-      if (!cached) rememberId(cacheKey, candidate.id);
     } catch (error) {
       // AbortError: a newer load replaced this one (the preview -> full-track
       // swap does that), so the source is fine and whoever loaded owns playback.
@@ -1052,8 +1050,8 @@ function App() {
         // one names a file ytdl can answer locally.
         const candidates = knownId ? [track] : cachedId ? [{ source: 'youtube', id: cachedId, dur: 0 }] : await findCandidates(track);
         if (!candidates[0]?.id) { prefetchRef.current.delete(key); return; }
-        rememberId(key, candidates[0].id);
         await runDownload(candidates[0].id, track.t);
+        rememberId(key, candidates[0].id);
         return undefined;
       } catch {
         prefetchRef.current.delete(key);
@@ -1274,24 +1272,25 @@ function App() {
       if (pending && pending.epoch === playbackEpoch.current && pending.trackKey === trackKey(queue[currentIndex])) {
         delete audio.dataset.pending;
         const expected = (pending.expected || 0) / 1000;
-        if (expected && Math.abs(actual - expected) > Math.max(8, expected * 0.2) && pending.index + 1 < pending.candidates.length) {
-          if (pending.cached) rememberId(pending.cacheKey, '');
-          else {
-            const actualKey = `${queue[currentIndex]?.t || ''}|${queue[currentIndex]?.a || ''}`;
-            rememberId(actualKey, pending.id);
-          }
+        const badDuration = Boolean(expected && Math.abs(actual - expected) > Math.max(8, expected * 0.2));
+        if (badDuration && pending.index + 1 < pending.candidates.length) {
+          rememberId(pending.cacheKey, '');
           audio.pause(); audio.removeAttribute('src'); audio.load();
           startResolvedTrack(queue[currentIndex], pending.candidates, pending.index + 1, pending.cacheKey, false, playbackEpoch.current);
           return;
         }
-        if (expected && Math.abs(actual - expected) > Math.max(8, expected * 0.2) && pending.cached) {
+        if (badDuration && pending.cached) {
           rememberId(pending.cacheKey, '');
-          delete audio.dataset.pending;
           audio.pause(); audio.removeAttribute('src'); audio.load();
           const retryTrack = { ...queue[currentIndex], source: '', id: '' };
           setQueue((current) => current.map((track, index) => index === currentIndex ? retryTrack : track));
           playTrackRef.current?.(retryTrack);
           return;
+        }
+        // Only remember the id once the loaded audio passes the duration check
+        // so a rejected or unvalidated candidate never poisons trackids.json.
+        if (!badDuration && !pending.cached && pending.id) {
+          rememberId(pending.cacheKey, pending.id);
         }
       }
       setActualDuration(actual);

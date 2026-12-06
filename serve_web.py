@@ -981,8 +981,81 @@ _YT_PLAIN = set("""official audio video music hd hq 4k 8k lyrics lyric visualize
                    original from the a an of and by with feat ft featuring prod
                    excerpt clip""".split())
 
-def rank_videos(videos, title, artist="", dur=0):
-    """Order YouTube candidates for a track whose title/artist/length we know.
+def _score_video(v, pos, ntitle, nartist, want_t, dur):
+    raw_title = v.get("title") or ""
+    ct = _ng_norm(raw_title)
+    ca = _ng_norm(v.get("artist") or "")
+    # Brackets are where uploaders put album metadata, so their words
+    # are not evidence of a different take; the markers below still
+    # catch "(with lyrics)" and friends. Strip them from the raw title:
+    # `_ng_norm` turns "(" into a space, so doing it afterwards matches
+    # nothing and every soundtrack upload was paying for "DELTARUNE
+    # Chapter 2 Soundtrack" as five extra words.
+    words = _ng_norm(_YT_BRACKETS.sub(" ", raw_title)).split()
+    core = " ".join(words)
+    s = 0.0
+    in_core = bool(want_t and any(w in core for w in want_t))
+    if want_t and not any(w in ct for w in want_t):
+        # Not the song at all: the artist's channel alone must not lift a
+        # different track above candidates that name this one.
+        s -= 2.5
+    elif want_t and not in_core:
+        # The requested title only appears inside brackets, e.g.
+        # "Mili - Hero (Limbus Company Canto VII Boss Theme)" when searching
+        # for "Boss Theme": that is a different song with a parenthetical tag.
+        s -= 3.5
+    if want_t:
+        # Coverage, not substring: "asgore" appears in every candidate here,
+        # so what separates them is the rest of the title.
+        s += 3.0 * sum(1 for w in want_t if w in ct) / len(want_t)
+        if in_core and (ct == ntitle or ct.endswith(" " + ntitle) or ct.startswith(ntitle + " ")):
+            s += 1.0        # "077. ASGORE (UNDERTALE Soundtrack)" style uploads
+    if nartist and ca:
+        # The artist's own channel is the strongest single signal, but a
+        # channel that merely mentions the artist ("Kendrick Lamar
+        # Spotlight") is a fan page, not the artist.
+        if ca == nartist or _YT_TOPIC.sub("", ca).strip() == nartist:
+            s += 2.5
+        elif ca in nartist:
+            s += 1.5        # "toby fox" for a track credited "Toby Fox, X"
+        elif nartist in ca:
+            s += 1.2
+        if _YT_TOPIC.search(v.get("artist") or ""):
+            s += 0.4        # "X - Topic": the label's own auto-upload, but not "X"
+    for field in (ct, ca):
+        if _YT_TAKE.search(field):
+            s -= 2.0
+            break
+    if want_t:
+        known = set(want_t) | set(nartist.split()) | _YT_PLAIN
+        extra = [w for w in words if w not in known]
+        # Two words are how official uploads carry album metadata - "077.",
+        # the game's name - so only the third one starts to look like a
+        # different take on the song.
+        s -= min(2.5, 0.55 * max(0, len(extra) - 2))
+        # Words *before* the title mean a longer title, which is how the
+        # next song in a soundtrack looks: "Field of Hopes and Dreams" is
+        # not "Hopes and Dreams". Album numbers and the artist's name in
+        # front of its own title ("077. ...", "Daft Punk - Get Lucky") are
+        # not that.
+        first = next((i for i, w in enumerate(words) if w in want_t), None)
+        if first:
+            s -= 0.9 * len([w for w in words[:first]
+                            if w not in known and not w.isdigit()])
+    d = v.get("dur") or 0
+    if dur and d:
+        # Graded, not a threshold: a few seconds of slack costs little, a
+        # different cut costs the whole 2.2, and it saturates there so the
+        # 2.5 for the artist's own channel still outranks it. Saturating at
+        # 40% off keeps the penalty proportional to what a tracklist can be
+        # wrong by without turning a 2h DJ set into a reason to play it.
+        off = abs(d - dur) / float(max(dur, 1))
+        s -= 2.2 * min(1.0, off / 0.4)
+    s -= 0.03 * pos         # YouTube's own order breaks the ties
+    return s
+
+def rank_videos(videos, title, artist="", dur=0, min_score=None):
+    """Order candidates for a track whose title/artist/length we know.
 
     The page used to sort these by |duration - expected| and play the closest,
     which throws away everything YouTube's own ranking and the track know
@@ -1004,68 +1077,9 @@ def rank_videos(videos, title, artist="", dur=0):
     want_t = [w for w in ntitle.split() if len(w) > 1]
     scored = []
     for pos, v in enumerate(videos):
-        ct = _ng_norm(v.get("title") or "")
-        ca = _ng_norm(v.get("artist") or "")
-        s = 0.0
-        if want_t and not any(w in ct for w in want_t):
-            # Not the song at all: the artist's channel alone must not lift a
-            # different track above candidates that name this one.
-            s -= 2.5
-        if want_t:
-            # Coverage, not substring: "asgore" appears in every candidate here,
-            # so what separates them is the rest of the title.
-            s += 3.0 * sum(1 for w in want_t if w in ct) / len(want_t)
-            if ct == ntitle or ct.endswith(" " + ntitle) or ct.startswith(ntitle + " "):
-                s += 1.0        # "077. ASGORE (UNDERTALE Soundtrack)" style uploads
-        if nartist and ca:
-            # The artist's own channel is the strongest single signal, but a
-            # channel that merely mentions the artist ("Kendrick Lamar
-            # Spotlight") is a fan page, not the artist.
-            if ca == nartist or _YT_TOPIC.sub("", ca).strip() == nartist:
-                s += 2.5
-            elif ca in nartist:
-                s += 1.5        # "toby fox" for a track credited "Toby Fox, X"
-            elif nartist in ca:
-                s += 1.2
-            if _YT_TOPIC.search(v.get("artist") or ""):
-                s += 0.4        # "X - Topic": the label's own auto-upload, but not "X"
-        for field in (ct, ca):
-            if _YT_TAKE.search(field):
-                s -= 2.0
-                break
-        if want_t:
-            known = set(want_t) | set(nartist.split()) | _YT_PLAIN
-            # Brackets are where uploaders put album metadata, so their words
-            # are not evidence of a different take; the markers above still
-            # catch "(with lyrics)" and friends. Strip them from the raw title:
-            # `_ng_norm` turns "(" into a space, so doing it afterwards matches
-            # nothing and every soundtrack upload was paying for "DELTARUNE
-            # Chapter 2 Soundtrack" as five extra words.
-            words = _ng_norm(_YT_BRACKETS.sub(" ", v.get("title") or "")).split()
-            extra = [w for w in words if w not in known]
-            # Two words are how official uploads carry album metadata - "077.",
-            # the game's name - so only the third one starts to look like a
-            # different take on the song.
-            s -= min(2.5, 0.55 * max(0, len(extra) - 2))
-            # Words *before* the title mean a longer title, which is how the
-            # next song in a soundtrack looks: "Field of Hopes and Dreams" is
-            # not "Hopes and Dreams". Album numbers and the artist's name in
-            # front of its own title ("077. ...", "Daft Punk - Get Lucky") are
-            # not that.
-            first = next((i for i, w in enumerate(words) if w in want_t), None)
-            if first:
-                s -= 0.9 * len([w for w in words[:first]
-                                if w not in known and not w.isdigit()])
-        d = v.get("dur") or 0
-        if dur and d:
-            # Graded, not a threshold: a few seconds of slack costs little, a
-            # different cut costs the whole 2.2, and it saturates there so the
-            # 2.5 for the artist's own channel still outranks it. Saturating at
-            # 40% off keeps the penalty proportional to what a tracklist can be
-            # wrong by without turning a 2h DJ set into a reason to play it.
-            off = abs(d - dur) / float(max(dur, 1))
-            s -= 2.2 * min(1.0, off / 0.4)
-        s -= 0.03 * pos         # YouTube's own order breaks the ties
+        s = _score_video(v, pos, ntitle, nartist, want_t, dur)
+        if min_score is not None and s < min_score:
+            continue
         scored.append((s, pos, v))
     scored.sort(key=lambda t: (-t[0], t[1]))
     return [v for _, _, v in scored]
@@ -1242,6 +1256,53 @@ def _ytdl_inproc(vid, progress=None):
         raise RuntimeError("yt-dlp failed")
     return name
 
+_MACOS_CA_LOCK = threading.Lock()
+_MACOS_CA_PATH = None
+_MACOS_CA_CHECKED = False
+
+def _macos_ca_bundle():
+    """Export macOS Keychain CAs once so subprocess yt-dlp trusts local/corporate
+    HTTPS proxies just like the parent Python process does via truststore."""
+    global _MACOS_CA_PATH, _MACOS_CA_CHECKED
+    if sys.platform != "darwin":
+        return None
+    if _MACOS_CA_CHECKED:
+        return _MACOS_CA_PATH
+    with _MACOS_CA_LOCK:
+        if _MACOS_CA_CHECKED:
+            return _MACOS_CA_PATH
+        _MACOS_CA_CHECKED = True
+        res = os.environ.get("RESOURCEPATH") or ""
+        ca_dir = os.path.join(res, "openssl.ca") if res else ""
+        existing = os.environ.get("SSL_CERT_FILE") or ""
+        if existing and (not ca_dir or not existing.startswith(ca_dir)) and os.path.isfile(existing):
+            _MACOS_CA_PATH = existing
+            return _MACOS_CA_PATH
+        chunks = []
+        for kc in (["/System/Library/Keychains/SystemRootCertificates.keychain"],
+                   ["/Library/Keychains/System.keychain"],
+                   []):
+            try:
+                r = subprocess.run(["security", "find-certificate", "-a", "-p"] + kc,
+                                   capture_output=True, text=True, timeout=10)
+                if r.returncode == 0 and "BEGIN CERTIFICATE" in r.stdout:
+                    chunks.append(r.stdout)
+            except Exception:
+                pass
+        if not chunks:
+            return None
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            dest = os.path.join(STATE, "macos_ca.pem")
+            tmp = dest + ".tmp"
+            with open(tmp, "w") as f:
+                f.write("\n".join(chunks))
+            os.replace(tmp, dest)
+            _MACOS_CA_PATH = dest
+        except Exception:
+            _MACOS_CA_PATH = None
+        return _MACOS_CA_PATH
+
 def ytdl(vid, progress=None):
     vid = re.sub(r"[^A-Za-z0-9_-]", "", vid or "")
     existing = track_path(vid)
@@ -1261,20 +1322,31 @@ def ytdl(vid, progress=None):
         raise RuntimeError("ffmpeg not found - needed to convert downloads to mp3")
     tmp = os.path.join(LIB, ".yt_" + vid + ".%(ext)s")
     cmd = YTDLP + ["-x", "--audio-format", "mp3", "--audio-quality", "128K",
-                   "--no-overwrites", "--newline", "-o", tmp,
-                   "https://www.youtube.com/watch?v=" + vid]
+                   "--no-overwrites", "--newline", "-o", tmp]
+    env = None
+    ca = _macos_ca_bundle()
+    if ca:
+        # yt-dlp hardcodes certifi.where() unless no-certifi is set, which
+        # ignores macOS Keychain CAs and breaks behind local/corporate proxies.
+        cmd += ["--compat-options", "no-certifi"]
+        env = dict(os.environ)
+        env["SSL_CERT_FILE"] = ca
+        env.pop("SSL_CERT_DIR", None)
+    cmd.append("https://www.youtube.com/watch?v=" + vid)
+    popen_kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1, env=env)
     if os.name == "posix":
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, bufsize=1, start_new_session=True)
-    else:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, bufsize=1)
+        popen_kw["start_new_session"] = True
+    p = subprocess.Popen(cmd, **popen_kw)
     with _procs_lock:
         _procs.add(p)
     watchdog = threading.Timer(300, _kill_proc, [p])
     watchdog.start()
+    last_err = ""
     try:
         for line in p.stdout:
+            if "ERROR:" in line:
+                last_err = line.strip()
             if progress:
                 m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
                 if m:
@@ -1286,7 +1358,7 @@ def ytdl(vid, progress=None):
             _procs.discard(p)
     name = _take_download(vid, progress)
     if not name:
-        raise RuntimeError("yt-dlp failed")
+        raise RuntimeError(last_err or "yt-dlp failed")
     return name
 
 _covers_cache = {"key": None, "map": {}, "files": {}}
@@ -1962,12 +2034,20 @@ def handle(path, params, hdr):
             except Exception as e:
                 errs[name] = str(e)[:90]
         if pick and one("t"):
-            # Only the YouTube lane is reordered: the others already rank on the
-            # same hints themselves (ng_search), or are single-track lookups.
+            # Rank YouTube and SoundCloud candidates on the track hints.
+            # SoundCloud is a fallback lane and its search happily returns
+            # unrelated tracks sharing a generic word like "Boss Theme", so
+            # drop low-scoring SoundCloud results instead of playing the wrong song.
             yt = [v for v in out if v.get("source") == "youtube"]
+            sc = [v for v in out if v.get("source") == "soundcloud"]
+            rest = [v for v in out if v.get("source") not in ("youtube", "soundcloud")]
+            ranked = []
             if yt:
-                out = rank_videos(yt, one("t"), one("a"), want_dur) + \
-                      [v for v in out if v.get("source") != "youtube"]
+                ranked.extend(rank_videos(yt, one("t"), one("a"), want_dur))
+            if sc:
+                ranked.extend(rank_videos(sc, one("t"), one("a"), want_dur, min_score=0.5))
+            ranked.extend(rest)
+            out = ranked
         return 200, "application/json", json.dumps({"results": out, "errors": errs}).encode(), None, False
     if path == "/api/play":
         src, tid = one("src"), one("id")

@@ -293,6 +293,49 @@ class PickApiTests(unittest.TestCase):
         ranked = serve_web.rank_videos(ASGORE, "ASGORE", "", 0)
         self.assertEqual(ranked[0]["id"], "0fficial")
 
+    def test_soundcloud_pick_drops_unrelated_bracket_matches(self):
+        # Regression for "Boss Theme" by LouisF (Balatro) falling back to
+        # SoundCloud and playing "Mili - Hero (Limbus Company Canto VII Boss Theme)".
+        sc_results = [
+            {"source": "soundcloud", "id": "sc-1678429410",
+             "title": "Mili - Compass (Limbus Company Canto V Boss Theme)",
+             "artist": "pastel burnt", "dur": 172, "full": True},
+            {"source": "soundcloud", "id": "sc-2407020252",
+             "title": "Limbus Company - Canto X Boss 2 Battle Theme",
+             "artist": "Sora Index", "dur": 205, "full": True},
+            {"source": "soundcloud", "id": "sc-1940629487",
+             "title": "Mili - Hero (Limbus Company Canto VII Boss Theme)",
+             "artist": "pastel burnt", "dur": 209, "full": True},
+        ]
+        saved = self.stub(lambda q: {"results": []})
+        serve_web.sc_search = lambda q: {"results": sc_results}
+        try:
+            code, j = self.search("/api/search?src=soundcloud&pick=1&q=LouisF%20Boss%20Theme"
+                                  "&t=Boss%20Theme&a=LouisF&d=241")
+        finally:
+            self.restore(saved)
+        self.assertEqual(code, 200)
+        self.assertEqual(j["results"], [])
+
+    def test_soundcloud_pick_keeps_a_real_match(self):
+        sc_results = [
+            {"source": "soundcloud", "id": "sc-59851160",
+             "title": "Partyt Är Igång!", "artist": "BᛝSSFIGHT",
+             "dur": 178, "full": True},
+            {"source": "soundcloud", "id": "sc-999",
+             "title": "Partyt är igång (feat. MLGB)", "artist": "Mysfröken",
+             "dur": 185, "full": True},
+        ]
+        saved = self.stub(lambda q: {"results": []})
+        serve_web.sc_search = lambda q: {"results": sc_results}
+        try:
+            code, j = self.search("/api/search?src=soundcloud&pick=1&q=Bossfight%20Partyt"
+                                  "&t=Partyt%20%C3%84r%20Ig%C3%A5ng!&a=Bossfight&d=178")
+        finally:
+            self.restore(saved)
+        self.assertEqual(code, 200)
+        self.assertEqual(j["results"][0]["id"], "sc-59851160")
+
 
 class PageWiringTests(unittest.TestCase):
     def test_the_page_asks_the_server_to_pick_instead_of_sorting_by_length(self):
@@ -301,7 +344,9 @@ class PageWiringTests(unittest.TestCase):
             jsx = fh.read()
         self.assertIn("pick=1", jsx)
         self.assertIn("&t=${encodeURIComponent(track.t || '')}", jsx)
+        self.assertIn("/api/search?src=soundcloud&pick=1&q=", jsx)
         self.assertNotIn("_delta", jsx, "the duration-only sort must not come back")
+        self.assertIn("audio.addEventListener('emptied', onReset)", jsx)
 
 
 if __name__ == "__main__":
