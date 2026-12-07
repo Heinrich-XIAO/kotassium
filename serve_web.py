@@ -206,6 +206,10 @@ FFMPEG = which("ffmpeg")
 # container. Desktops keep the subprocess + mp3 conversion path.
 YTDLP_INPROC = (os.environ.get("KOTASSIUM_YTDLP") == "inproc"
                 or (YTDLP is None and hasattr(sys, "getandroidapilevel")))
+# m4a first: Android keeps the container as-is, and an HTTPS filtering proxy
+# that inspects media can verify MP4 audio but answers 403 to yt-dlp's
+# default WebM/Opus pick.
+YT_AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 LINKS = os.path.join(STATE, "links.json")
 TRACKIDS = os.path.join(STATE, "trackids.json")
 _lock = threading.RLock()
@@ -1235,7 +1239,7 @@ def _ytdl_inproc(vid, progress=None):
 
     opts = {
         "outtmpl": os.path.join(LIB, ".yt_" + vid + ".%(ext)s"),
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "format": YT_AUDIO_FORMAT,
         "noplaylist": True,
         "nooverwrites": True,
         "quiet": True,
@@ -1321,7 +1325,7 @@ def ytdl(vid, progress=None):
     if not FFMPEG:
         raise RuntimeError("ffmpeg not found - needed to convert downloads to mp3")
     tmp = os.path.join(LIB, ".yt_" + vid + ".%(ext)s")
-    cmd = YTDLP + ["-x", "--audio-format", "mp3", "--audio-quality", "128K",
+    cmd = YTDLP + ["-f", YT_AUDIO_FORMAT, "-x", "--audio-format", "mp3", "--audio-quality", "128K",
                    "--no-overwrites", "--newline", "-o", tmp]
     env = None
     ca = _macos_ca_bundle()
