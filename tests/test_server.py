@@ -432,6 +432,36 @@ class ResolverTests(unittest.TestCase):
     def test_ytdlp_resolves(self):
         self.assertTrue(serve_web.YTDLP, "yt-dlp should resolve to a command")
 
+    def test_desktop_download_asks_for_m4a_audio_first(self):
+        # A filtering HTTPS proxy that can only inspect MP4 answered 403 to
+        # yt-dlp's default pick, WebM/Opus, so every desktop download failed.
+        launched = []
+
+        class FakeProc:
+            stdout = iter(())
+
+            def wait(self):
+                return 1
+
+        def fake_popen(cmd, **kw):
+            launched.append(cmd)
+            return FakeProc()
+
+        lib = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, lib, True)
+        for name, value in (("LIB", lib), ("FFMPEG", "/bin/true"), ("YTDLP", ["yt-dlp"]),
+                            ("YTDLP_INPROC", False), ("_macos_ca_bundle", lambda: None)):
+            self.addCleanup(setattr, serve_web, name, getattr(serve_web, name))
+            setattr(serve_web, name, value)
+        self.addCleanup(setattr, serve_web.subprocess, "Popen", serve_web.subprocess.Popen)
+        serve_web.subprocess.Popen = fake_popen
+
+        with self.assertRaises(RuntimeError):
+            serve_web.ytdl("jNQXAC9IVRw")
+        cmd = launched[0]
+        self.assertIn("-f", cmd)
+        self.assertEqual(cmd[cmd.index("-f") + 1], "bestaudio[ext=m4a]/bestaudio/best")
+
     def test_host_helpers(self):
         self.assertTrue(serve_web.host_allowed("127.0.0.1:8421"))
         self.assertTrue(serve_web.host_allowed("localhost"))
