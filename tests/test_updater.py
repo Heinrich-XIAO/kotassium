@@ -88,6 +88,45 @@ class AssetTests(unittest.TestCase):
         self.assertIn("update check failed", st["error"])
         self.assertFalse(st["available"])
 
+    def test_check_retries_a_transient_github_error(self):
+        # "update check failed: HTTP Error 502: Bad Gateway" was one bad
+        # gateway reply; the retry a second later succeeds.
+        calls = []
+
+        def flaky_tag(timeout=15):
+            calls.append(1)
+            if len(calls) == 1:
+                raise updater.urllib.error.HTTPError(
+                    updater.RELEASES, 502, "Bad Gateway", {}, None)
+            return "v2.1.0"
+
+        real = updater.latest_tag, updater._get, updater.time.sleep
+        updater.latest_tag = flaky_tag
+        updater._get = lambda url, timeout=15: b"ab  Kotassium-2.1.0-arm64.pkg\n"
+        updater.time.sleep = lambda s: None
+        try:
+            self.assertEqual(updater.latest_release()["tag_name"], "v2.1.0")
+        finally:
+            updater.latest_tag, updater._get, updater.time.sleep = real
+        self.assertEqual(len(calls), 2)
+
+    def test_check_does_not_retry_a_client_error(self):
+        calls = []
+
+        def missing(timeout=15):
+            calls.append(1)
+            raise updater.urllib.error.HTTPError(updater.RELEASES, 404, "Not Found", {}, None)
+
+        real = updater.latest_tag, updater.time.sleep
+        updater.latest_tag = missing
+        updater.time.sleep = lambda s: None
+        try:
+            with self.assertRaises(updater.urllib.error.HTTPError):
+                updater.latest_release()
+        finally:
+            updater.latest_tag, updater.time.sleep = real
+        self.assertEqual(len(calls), 1)
+
     def test_check_marks_available(self):
         real_rel, real_ver = updater.latest_release, updater.current_version
         updater.latest_release = lambda: json.loads(json.dumps(RELEASE))

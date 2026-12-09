@@ -191,6 +191,30 @@ def configure_tls():
 
 # ---------------------------------------------------------------- GitHub
 
+# github.com answers a 502/503/504 now and then for a few seconds, and a check
+# that gave up on the first one put "update check failed: HTTP Error 502: Bad
+# Gateway" in the pill although the next request would have worked. Server-side
+# and network failures are retried with a short backoff; a 4xx is an answer
+# (no such release, refused), so it is raised at once.
+RETRY_WAITS = (1, 3)
+
+
+def _transient(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500 or e.code == 429
+    return isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def _retrying(fn, *args, **kwargs):
+    for wait in RETRY_WAITS + (None,):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            if wait is None or not _transient(e):
+                raise
+            time.sleep(wait)
+
+
 def _get(url, timeout=15):
     configure_tls()
     req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -232,8 +256,8 @@ def release_from_sums(tag, sums_text):
 
 
 def latest_release():
-    tag = latest_tag()
-    sums = _get("%s/download/%s/SHA256SUMS" % (RELEASES, urllib.parse.quote(tag)))
+    tag = _retrying(latest_tag)
+    sums = _retrying(_get, "%s/download/%s/SHA256SUMS" % (RELEASES, urllib.parse.quote(tag)))
     return release_from_sums(tag, sums.decode("utf-8", "replace"))
 
 
