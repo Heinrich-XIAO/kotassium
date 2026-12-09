@@ -1200,6 +1200,53 @@ def _make_preview(out, vid):
     except Exception:
         pass
 
+def _is_dash(path):
+    """True for a fragmented DASH MP4 (ftyp major brand 'dash'), which is what
+    YouTube serves and yt-dlp keeps when its ffmpeg fixup cannot run."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return False
+    return head[4:8] == b"ftyp" and head[8:12] == b"dash"
+
+def _remux_dash(path):
+    """Rewrite a DASH .m4a as a plain MP4, losslessly. AVFoundation (so the
+    macOS WKWebView) times each packet of a DASH file at twice its length -
+    a 192s song reports 384s - and plays it as constant crackle; the samples
+    themselves decode identically. Returns True when the file was rewritten."""
+    if not FFMPEG or not _is_dash(path):
+        return False
+    tmp = os.path.join(os.path.dirname(path), ".remux_" + os.path.basename(path))
+    try:
+        rc = run_proc([FFMPEG, "-y", "-i", path, "-c", "copy", "-movflags", "+faststart",
+                       "-f", "mp4", tmp],
+                      timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if rc == 0 and os.path.getsize(tmp) > 0:
+            os.replace(tmp, path)
+            return True
+    except Exception:
+        pass
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    return False
+
+def repair_dash_library():
+    """Remux DASH .m4a files already in the library (downloads made while
+    yt-dlp could not find ffmpeg). Runs once at launch, in the background."""
+    def run():
+        try:
+            names = os.listdir(LIB)
+        except OSError:
+            return
+        for f in names:
+            if not f.startswith(".") and audio_ext(f) == ".m4a":
+                _remux_dash(os.path.join(LIB, f))
+    if FFMPEG:
+        threading.Thread(target=run, daemon=True).start()
+
 def _take_download(vid, progress=None):
     """Move the finished .yt_<id>.<ext> into place and return its basename."""
     for f in sorted(os.listdir(LIB)):
@@ -1208,6 +1255,7 @@ def _take_download(vid, progress=None):
             if os.path.exists(src):
                 out = os.path.join(LIB, vid + audio_ext(f))
                 os.replace(src, out)
+                _remux_dash(out)
                 _make_preview(out, vid)
                 if progress:
                     progress(100.0)
@@ -2425,6 +2473,7 @@ def make_server(host="0.0.0.0", port=PORT):
     """Build (but do not start) the HTTP server. Import-safe for desktop.py."""
     srv = ThreadingHTTPServer((host, port), H)
     warm_ytdlp()
+    repair_dash_library()
     return srv
 
 def warm_ytdlp():

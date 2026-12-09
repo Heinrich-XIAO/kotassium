@@ -667,6 +667,37 @@ class LibraryFormatTests(unittest.TestCase):
         self.assertEqual(serve_web.track_name("abc.m4a"), "abc")
 
 
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+class DashRemuxTests(unittest.TestCase):
+    """yt-dlp keeps YouTube's fragmented DASH .m4a when its ffmpeg fixup cannot
+    run. macOS's WebView times that file at twice its length and plays it as
+    constant crackle, so the server rewrites it as a plain MP4."""
+
+    def test_dash_download_becomes_plain_mp4(self):
+        import subprocess
+        tmp = tempfile.mkdtemp(prefix="kot-dash-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        dash = os.path.join(tmp, "vid.m4a")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=3",
+                        "-c:a", "aac", "-brand", "dash",
+                        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                        "-frag_duration", "500000", "-f", "mp4", dash], check=True)
+        self.assertTrue(serve_web._is_dash(dash))
+        saved = serve_web.FFMPEG
+        serve_web.FFMPEG = shutil.which("ffmpeg")
+        try:
+            self.assertTrue(serve_web._remux_dash(dash))
+            self.assertFalse(serve_web._remux_dash(dash))  # already plain: no-op
+        finally:
+            serve_web.FFMPEG = saved
+        self.assertFalse(serve_web._is_dash(dash))
+        self.assertEqual(os.listdir(tmp), ["vid.m4a"])  # no temp file left
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                    "-of", "csv=p=0", dash], capture_output=True, text=True,
+                                   check=True).stdout)
+        self.assertAlmostEqual(dur, 3.0, delta=0.1)
+
+
 class BaseDirTests(unittest.TestCase):
     def test_env_override_wins(self):
         saved = os.environ.get("KOTASSIUM_BASE")
