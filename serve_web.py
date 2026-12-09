@@ -1325,8 +1325,12 @@ def ytdl(vid, progress=None):
     if not FFMPEG:
         raise RuntimeError("ffmpeg not found - needed to convert downloads to mp3")
     tmp = os.path.join(LIB, ".yt_" + vid + ".%(ext)s")
+    # --ffmpeg-location: an app opened from Finder runs with PATH
+    # /usr/bin:/bin:/usr/sbin:/sbin, so yt-dlp could not find the Homebrew
+    # ffmpeg that which() located, the mp3 conversion failed and the source
+    # .m4a was kept instead.
     cmd = YTDLP + ["-f", YT_AUDIO_FORMAT, "-x", "--audio-format", "mp3", "--audio-quality", "128K",
-                   "--no-overwrites", "--newline", "-o", tmp]
+                   "--ffmpeg-location", FFMPEG, "--no-overwrites", "--newline", "-o", tmp]
     env = None
     ca = _macos_ca_bundle()
     if ca:

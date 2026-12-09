@@ -461,6 +461,9 @@ class ResolverTests(unittest.TestCase):
         cmd = launched[0]
         self.assertIn("-f", cmd)
         self.assertEqual(cmd[cmd.index("-f") + 1], "bestaudio[ext=m4a]/bestaudio/best")
+        # yt-dlp is handed the ffmpeg the server found: Finder's PATH has no
+        # /opt/homebrew/bin, so yt-dlp's own lookup misses it.
+        self.assertEqual(cmd[cmd.index("--ffmpeg-location") + 1], "/bin/true")
 
     def test_host_helpers(self):
         self.assertTrue(serve_web.host_allowed("127.0.0.1:8421"))
