@@ -737,6 +737,9 @@ function App() {
     const item = suppliedLinks[i];
     if (!item) return;
     const req = ++requestRef.current;
+    // A song picked while this waits on the network outranks the playlist:
+    // only playTrack moves the epoch, and requestRef never sees it.
+    const epoch = playbackEpoch.current;
     const key = item.url || item.name || '';
     let full = null;
     let tracks = [];
@@ -767,8 +770,8 @@ function App() {
         const job = prefetchJobsRef.current.get(trackKey(choice));
         const warmedOk = job ? await job.then((value) => value !== false, () => false) : true;
         if (!warmedOk) prefetchJobsRef.current.delete(trackKey(choice));
-        if (req !== requestRef.current) return;
       }
+      if (req !== requestRef.current || epoch !== playbackEpoch.current) return;
       const index = warmedIndex >= 0 ? warmedIndex : (shuffle ? Math.floor(Math.random() * tracks.length) : 0);
       startQueueRef.current(tracks, item.name || 'Playlist', index);
     } catch (error) { toast(error.message || 'Could not start this playlist'); }
@@ -945,7 +948,9 @@ function App() {
     const key = link?.url || link?.name || '';
     const warmup = key && warmedPlaylists.current.get(key);
     if (warmup) {
+      const epoch = playbackEpoch.current;
       const full = await warmup;
+      if (epoch !== playbackEpoch.current) return;
       if (full?.choice) {
         const choiceIndex = playlist.findIndex((track) => trackKey(track) === trackKey(full.choice));
         if (choiceIndex >= 0) { startQueue(playlist, view.name || '', choiceIndex); return; }
@@ -961,8 +966,10 @@ function App() {
     const seed = queue[currentIndex];
     if (!seed) return false;
     smartLoadingRef.current = true;
+    const epoch = playbackEpoch.current;
     try {
       const response = await API(`/api/recommend?t=${encodeURIComponent(seed.t || '')}&a=${encodeURIComponent(seed.a || '')}`);
+      if (epoch !== playbackEpoch.current) return true;
       const additions = (response.results || []).map((track) => ({ t: track.title, a: track.artist, ms: (track.dur || 0) * 1000, cover: track.cover || '', album: track.album || '' }));
       const seen = new Set(queue.map(trackKey));
       const fresh = additions.filter((track) => !seen.has(trackKey(track)) && seen.add(trackKey(track)));
@@ -983,7 +990,9 @@ function App() {
     if (repeat === 2) { playIndex(currentIndex); return; }
     const n = chooseNext();
     if (n >= 0) { playIndex(n, queue, playingPlaylist, shuffle && queue.length > 1); return; }
+    const epoch = playbackEpoch.current;
     if (smartShuffle && await fetchSmartShuffle()) return;
+    if (epoch !== playbackEpoch.current) return;
     if (shuffle && queue.length > 1) {
       const order = shuffledExcept(queue.length, currentIndex);
       if (order.length) playIndex(order[0], queue, playingPlaylist, false, order);
