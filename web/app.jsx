@@ -337,6 +337,16 @@ const sizeText = (bytes) => {
   return `${(bytes / 1e9).toFixed(1)} GB`;
 };
 
+// The server downloads every playlist song ahead of time (bg_status in
+// serve_web.py); this is its one-line report.
+const bgCacheText = (bg) => {
+  const failed = bg.failed?.length ? ` · ${bg.failed.length} could not be found` : '';
+  if (bg.state === 'paused') return `Downloading paused: YouTube asked us to slow down${failed}`;
+  const left = Math.max(0, bg.missing - (bg.failed?.length || 0));
+  if (!left) return `Every playlist song is downloaded${failed}`;
+  return `Downloading ${left} more playlist song${left === 1 ? '' : 's'} in the background${failed}`;
+};
+
 // Downloaded audio is a cache: every track is fetched again when it next plays.
 function CacheSettings({ audioRef, cacheRef, toast }) {
   const [stats, setStats] = useState(null);
@@ -344,7 +354,7 @@ function CacheSettings({ audioRef, cacheRef, toast }) {
   useEffect(() => { API('/api/cache').then(setStats, () => {}); }, []);
 
   const clear = async () => {
-    if (!window.confirm('Delete every downloaded song? Playlists stay, and each song is matched and downloaded again when you play it.')) return;
+    if (!window.confirm('Delete every downloaded song? Playlists stay, and each song is matched again and downloaded again in the background.')) return;
     // Spare the track that is playing, so clearing does not cut it off.
     const playing = decodeURIComponent((audioRef.current?.src || '').split('/lib/')[1] || '');
     const keep = playing ? [playing.replace(/\.[^.]+$/, '').replace(/_preview$/, '')] : [];
@@ -374,6 +384,7 @@ function CacheSettings({ audioRef, cacheRef, toast }) {
         <div className="setting-copy">
           <b>Song cache</b>
           <small>{!stats ? 'Checking...' : empty ? 'No downloaded songs' : `${stats.tracks} song${stats.tracks === 1 ? '' : 's'} · ${sizeText(stats.bytes)}`}</small>
+          {stats?.bg && stats.bg.state !== 'off' && <small id="bgCacheStatus">{bgCacheText(stats.bg)}</small>}
         </div>
         <button type="button" id="clearCacheBtn" className="setting-act" disabled={!stats || empty || clearing} onClick={clear}>{clearing ? 'Clearing...' : 'Clear'}</button>
       </div>
@@ -611,7 +622,6 @@ function App() {
     return () => query.removeEventListener('change', onChange);
   }, []);
   const [linkValue, setLinkValue] = useState('');
-  const [bgDownload, setBgDownload] = useState(false);
   const [busy, setBusy] = useState(false);
   const [toastItems, setToastItems] = useState([]);
   const toastItemsRef = useRef([]);
@@ -821,16 +831,6 @@ function App() {
     return promise;
   }, [downloadId]);
 
-  // Playback and prefetch mark their searches/downloads here so the opt-in
-  // background lane can yield: it never starts an item while this is above
-  // zero, which is what keeps prefetch (and whatever you press play on) in
-  // front of the queue.
-  const interactiveRef = useRef(0);
-  const asInteractive = useCallback(async (fn) => {
-    interactiveRef.current += 1;
-    try { return await fn(); } finally { interactiveRef.current = Math.max(0, interactiveRef.current - 1); }
-  }, []);
-
   const playTrackRef = useRef(null);
   const findCandidates = useCallback(async (track) => {
     const q = `${track.a ? `${track.a} ` : ''}${track.t || ''}`;
@@ -857,7 +857,7 @@ function App() {
     const candidate = candidates[candidateIndex];
     if (!candidate) { toast(`Could not find a matching source for ${track.t || 'track'}`); return; }
     try {
-      const result = await asInteractive(() => downloadId(candidate.id, track.t, false));
+      const result = await downloadId(candidate.id, track.t, false);
       if (epoch !== playbackEpoch.current) return;
       const expected = Number(track.ms) || 0;
       const pending = { trackKey: trackKey(track), candidates, index: candidateIndex, expected, cacheKey, cached, id: candidate.id, epoch };
@@ -876,7 +876,7 @@ function App() {
       }
       toast(error.message || `Could not fetch ${track.t || 'track'}`);
     }
-  }, [asInteractive, downloadId, rememberId, toast]);
+  }, [downloadId, rememberId, toast]);
 
   const playTrack = useCallback(async (track) => {
     if (!track) return;
@@ -901,7 +901,7 @@ function App() {
           // deleted file, dead video, wrong duration - clears this cache and
           // re-enters playTrack, which falls through to findCandidates below.
           candidates = [{ source: 'youtube', id: cached, dur: 0 }];
-        } else candidates = await asInteractive(() => findCandidates(track));
+        } else candidates = await findCandidates(track);
         if (epoch !== playbackEpoch.current) return;
         if (!candidates.length) { toast(`No source found for ${track.t || 'track'}`); return; }
         const cachedIndex = cached ? candidates.findIndex((c) => c.id === cached) : -1;
@@ -926,7 +926,7 @@ function App() {
       try { const r = await fetch(url); if (!r.ok) why = (await r.text()).trim(); } catch {}
       if (epoch === playbackEpoch.current) toast(why || 'Playback could not start');
     });
-  }, [asInteractive, findCandidates, startResolvedTrack, toast]);
+  }, [findCandidates, startResolvedTrack, toast]);
   playTrackRef.current = playTrack;
 
   const startQueue = useCallback((tracks, name = '', index = 0) => {
@@ -1171,11 +1171,7 @@ function App() {
     const key = trackKey(track);
     if (prefetchJobsRef.current.has(key)) return prefetchJobsRef.current.get(key);
     prefetchRef.current.add(key);
-    // asInteractive takes the function and awaits its result. Invoking the
-    // arrow here (an extra `()` after the closing brace) handed it a promise
-    // instead, so every warm-up job resolved to `fn is not a function`, and
-    // any click that awaited one lost its playback.
-    const pending = asInteractive(async () => {
+    const pending = (async () => {
       try {
         const knownId = track.id && (track.source === 'youtube' || track.source === 'newgrounds' || track.source === 'soundcloud');
         const cachedId = !track.source && cacheRef.current[key];
@@ -1191,70 +1187,12 @@ function App() {
         prefetchRef.current.delete(key);
         return false;
       }
-    });
+    })();
     prefetchJobsRef.current.set(key, pending);
     return pending;
-  }, [asInteractive, findCandidates, rememberId, runDownload]);
+  }, [findCandidates, rememberId, runDownload]);
   prefetchTrackRef.current = prefetchTrack;
 
-  // Opt-in background download (the add-link checkbox, off by default): one
-  // track at a time that only ever starts while playback and prefetch are
-  // idle, with a few seconds of air between items - this lane shares the
-  // search and download queues with everything else, so it never bursts.
-  const bgQueueRef = useRef([]);
-  const bgRunningRef = useRef(false);
-  const startBackgroundDownload = useCallback((tracks, name) => {
-    const items = (tracks || []).filter((t) => t && t.t);
-    if (!items.length) return;
-    bgQueueRef.current.push(...items);
-    toast(`Downloading ${items.length} ${items.length === 1 ? 'song' : 'songs'}${name ? ` from ${name}` : ''}`);
-    if (bgRunningRef.current) return;
-    bgRunningRef.current = true;
-    const fetchOne = async (track) => {
-      const key = trackKey(track);
-      const knownId = track.id && (track.source === 'youtube' || track.source === 'newgrounds' || track.source === 'soundcloud');
-      const remember = (id) => rememberId(key, id);
-      const forget = () => { if (!knownId && cacheRef.current[key]) rememberId(key, ''); };
-      const discover = async () => (await findCandidates(track))[0]?.id || '';
-      const remembered = knownId ? track.id : cacheRef.current[key];
-      const id = knownId ? remembered : remembered || await discover();
-      if (!id) return false;
-      try {
-        await runDownload(id, track.t);
-        if (!knownId) remember(id);
-        return true;
-      } catch {
-        // A remembered id can point at a dead video: forget it and take one
-        // fresh discovery pass before giving up on the track. Only ids that
-        // actually worked are ever written back to the cache.
-        forget();
-        if (knownId || !remembered) return false;
-        const fresh = await discover();
-        if (!fresh) return false;
-        try { await runDownload(fresh, track.t); remember(fresh); return true; } catch { forget(); return false; }
-      }
-    };
-    (async () => {
-      let saved = 0, failed = 0;
-      try {
-        while (bgQueueRef.current.length) {
-          // Yield first: never start a background item while playback or
-          // prefetch has work in flight.
-          while (interactiveRef.current > 0) await new Promise((resolve) => setTimeout(resolve, 900));
-          const track = bgQueueRef.current.shift();
-          if (!track) break;
-          if (await fetchOne(track)) saved += 1;
-          else failed += 1;
-          if (bgQueueRef.current.length) {
-            await new Promise((resolve) => setTimeout(resolve, 4000 + Math.random() * 6000));
-          }
-        }
-      } finally {
-        bgRunningRef.current = false;
-      }
-      toast(failed ? `Downloaded ${saved}, ${failed} failed` : `Downloaded ${saved} ${saved === 1 ? 'song' : 'songs'}`);
-    })();
-  }, [findCandidates, rememberId, runDownload, toast]);
 
   // The next-track identity is derived from the queue state, so changes to the
   // queue, current item, shuffle order, or repeat mode always reconsider it.
@@ -1564,7 +1502,6 @@ function App() {
       setLinkValue(''); setLinkOpen(false);
       const updated = await loadLinks();
       toast(`Added ${j.name || 'playlist'} · ${(j.tracks || []).length} songs`);
-      if (bgDownload) startBackgroundDownload(j.tracks || [], j.name || '');
       const ix = updated.findIndex((p) => p.url === url || p.name === j.name);
       if (ix >= 0) await loadPlaylist(ix, false, updated);
     } catch (error) { toast(`Could not open link: ${error.message || 'network error'}`); }
@@ -1572,7 +1509,7 @@ function App() {
       toastItemsRef.current.filter((item) => item.message.startsWith('Opening Spotify link')).forEach((item) => dismissToast(item.id));
       clearInterval(resolving); setBusy(false);
     }
-  }, [bgDownload, dismissToast, linkValue, loadLinks, loadPlaylist, startBackgroundDownload, toast]);
+  }, [dismissToast, linkValue, loadLinks, loadPlaylist, toast]);
 
   const goHome = useCallback(() => { setQuery(''); setView({ type: 'home' }); }, []);
 
@@ -1667,7 +1604,6 @@ function App() {
   const addLibraryLink = useCallback(() => {
     setLinkValue('');
     setLinkOpen(true);
-    setBgDownload(false);
     // The phone drawer hands over to the dialog: two open modals would each trap Tab.
     setDrawerOpen(false);
   }, []);
@@ -1969,7 +1905,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
     {linkOpen && <div className="link-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setLinkOpen(false); }}>
       <section className="link-dialog" role="dialog" aria-modal="true" aria-labelledby="linkTitle">
         <header className="link-dialog-head"><h2 id="linkTitle">Add a Spotify link</h2><button className="settings-close" onClick={() => setLinkOpen(false)} disabled={busy} aria-label="Close add link dialog"><Icon name="close" size={20}/></button></header>
-        <form className="link-form" onSubmit={(event) => { event.preventDefault(); if (!busy) addLink(); }}><label htmlFor="plink" className="sr-only">Playlist, album or track link</label><div className="link-input-wrap"><input id="plink" type="url" value={linkValue} onChange={(event) => setLinkValue(event.target.value)} placeholder="https://open.spotify.com/…" autoComplete="url" required disabled={busy}/></div><div className="link-opt" onClick={toggleRow}><span><b>Download all tracks</b></span><button id="bgdl" type="button" className={`setting-switch ${bgDownload ? 'enabled' : ''}`} role="switch" aria-checked={bgDownload} aria-label="Download all tracks" onClick={() => setBgDownload((value) => !value)} disabled={busy}><i/></button></div><button className="link-submit" type="submit" disabled={busy || !linkValue.trim()}>{busy ? <><i className="link-spinner"/>Adding to library…</> : 'Add'}</button></form>
+        <form className="link-form" onSubmit={(event) => { event.preventDefault(); if (!busy) addLink(); }}><label htmlFor="plink" className="sr-only">Playlist, album or track link</label><div className="link-input-wrap"><input id="plink" type="url" value={linkValue} onChange={(event) => setLinkValue(event.target.value)} placeholder="https://open.spotify.com/…" autoComplete="url" required disabled={busy}/></div><button className="link-submit" type="submit" disabled={busy || !linkValue.trim()}>{busy ? <><i className="link-spinner"/>Adding to library…</> : 'Add'}</button></form>
       </section>
     </div>}
     <div id="mid" className={sideDragWidth !== null ? 'resizing' : ''}>{drawerOpen && narrow && <div className="scrim" onClick={() => setDrawerOpen(false)}/>}<aside id="side" role={drawerOpen && narrow ? 'dialog' : undefined} aria-modal={drawerOpen && narrow ? true : undefined} aria-label="Library" className={`${(sideResizePreview !== null ? sideResizePreview : collapsed) ? 'collapsed' : ''} ${drawerOpen ? 'open' : ''} ${links.length ? '' : 'bare'}`} onTouchStart={(e) => gestureStart(e, 'side')} onTouchMove={(e) => gestureMove(e, 'side')} onTouchEnd={(e) => gestureEnd(e, 'side')} onTouchCancel={(e) => gestureEnd(e, 'side')} onClickCapture={suppressGestureClick}><div id="sideHead"><button id="libToggle" onClick={toggleSide} data-tooltip={narrow ? 'Close library' : collapsed ? 'Expand library' : 'Collapse library'} aria-label={narrow ? 'Close library' : collapsed ? 'Expand library' : 'Collapse library'}><Icon name="library" size={20}/><b>Your library</b></button><button id="addBtn" onClick={addLibraryLink} data-tooltip="Add Spotify link" aria-label="Add Spotify link"><Icon name="add" size={20}/></button></div><div id="sideList">{links.length ? links.map((p, i) => <div className={`pitem ${view.type === 'playlist' && view.name === p.name ? 'active' : ''}`} key={p.url || p.name} data-tooltip={collapsed ? p.name : undefined} role="link" tabIndex={0} aria-label={`Open ${p.name}`} onClick={() => loadPlaylist(i)} onKeyDown={onActivate(() => loadPlaylist(i))}><div className="pcover" data-tooltip={collapsed ? p.name || '?' : undefined} style={{ background: coverBackground(p.cover || p.tracks?.[0]?.cover, p.name) }} onMouseEnter={() => warmCover(p.cover || p.tracks?.[0]?.cover)} onClick={(e) => { if (window.matchMedia('(hover: none)').matches) return; e.stopPropagation(); loadPlaylist(i, true); }}>{coverInitial(p.name, p.cover || p.tracks?.[0]?.cover)}<button className="pcoverPlay" tabIndex={-1} data-tooltip={`Play ${p.name}`} aria-label={`Play ${p.name}`} onClick={(e) => { e.stopPropagation(); loadPlaylist(i, true); }}><Icon name="play" size={20}/></button></div><div className="pmeta"><b>{p.name || '?'}</b><small>{songCount(p)}</small></div></div>) : null}</div></aside><div id="sideResize" role="separator" aria-label="Resize library" aria-orientation="vertical" aria-valuemin={68} aria-valuemax={262} aria-valuenow={sideDragWidth ?? (collapsed ? 68 : 262)} tabIndex={0} onPointerDown={startSidebarResize} onPointerMove={moveSidebarResize} onPointerUp={finishSidebarResize} onPointerCancel={finishSidebarResize} onKeyDown={keySidebarResize}/><main id="main" tabIndex={-1}>{renderMain()}</main></div>

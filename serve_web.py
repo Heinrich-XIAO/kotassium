@@ -540,18 +540,30 @@ def follow(url):
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.status, r.read().decode("utf-8", "replace")
 
+class RateLimited(RuntimeError):
+    """YouTube refused us: a 429, or a bot check in place of results."""
+
 def yt_search(q):
-    # Scrape YouTube's public results page for video ids (no API key).
+    """Scrape YouTube's public results page for video ids (no API key).
+
+    A refusal raises instead of answering {"results": []}: /api/search records
+    it per lane, and the background cache backs off instead of marking every
+    song "no source" while YouTube is rate-limiting us."""
     UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+    req = urllib.request.Request(
+        "https://www.youtube.com/results?search_query=" + urllib.parse.quote(q) + "&hl=en&gl=US",
+        headers={"User-Agent": UA, "Accept-Language": "en"})
     try:
-        req = urllib.request.Request(
-            "https://www.youtube.com/results?search_query=" + urllib.parse.quote(q) + "&hl=en&gl=US",
-            headers={"User-Agent": UA, "Accept-Language": "en"})
         with urllib.request.urlopen(req, timeout=30) as r:
             html = r.read().decode("utf-8", "replace")
-        m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
-        if not m:
-            return {"results": []}
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            raise RateLimited("youtube search: HTTP 429") from None
+        raise
+    m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
+    if not m:
+        raise RateLimited("youtube search: no results page (bot check)")
+    try:
         d = json.loads(m.group(1))
         out = []
 
@@ -1882,6 +1894,8 @@ def sync_boot():
     except Exception as e:
         print("[kotassium-web] cover migration failed: %s" % str(e)[:120], flush=True)
     threading.Thread(target=_spoke_loop, daemon=True).start()
+    if BG_CACHE:
+        threading.Thread(target=_bg_loop, daemon=True).start()
     cfg = load_sync_config()
     if cfg["hub"]["on"]:
         hub_start(cfg["hub"]["port"])
@@ -2131,6 +2145,7 @@ def handle(path, params, hdr):
         # t/a/d are the page's title, artist and length hints, and the YouTube
         # lane ranks on them instead of leaving the page to sort by duration.
         pick = one("pick") == "1"
+        _interactive_at[0] = time.time()
         try:
             want_dur = float(one("d") or 0)
         except ValueError:
@@ -2304,6 +2319,7 @@ def handle(path, params, hdr):
     if path == "/api/health":
         return 200, "application/json", json.dumps({"ok": True, "app": "kotassium", "pid": os.getpid()}).encode(), None, False
     if path == "/api/ytdl":
+        _interactive_at[0] = time.time()
         try:
             return 200, "application/json", json.dumps({"job": job_start_ytdl(one("id"))}).encode(), None, False
         except Exception as e:
@@ -2347,7 +2363,7 @@ def handle(path, params, hdr):
             m = {}
         return 200, "application/json", json.dumps(m).encode(), None, False
     if path == "/api/cache":
-        return _ok_json(cache_stats())
+        return _ok_json(dict(cache_stats(), bg=bg_status()))
     if path == "/api/library":
         out = []
         for f in sorted(os.listdir(LIB)):
@@ -2543,6 +2559,201 @@ class H(BaseHTTPRequestHandler):
             print("[%s] %s %s -> %s" % (time.strftime("%H:%M:%S"), self.client_address[0], self.path, getattr(self, "_code", "?")), flush=True)
         except Exception:
             pass
+
+# ------------------------------------------------------- background cache
+# Every song in a playlist is downloaded ahead of time, one at a time, so
+# pressing play never waits on a search and a song that cannot be found shows
+# up in Settings instead of as a failed play. It runs on desktop only:
+# Android downloads in-process, holds a wake lock for each one and is often on
+# mobile data. The pacing is the point - each song costs a YouTube search and
+# a yt-dlp download, and YouTube answers a burst with 429s and bot checks.
+BG_CACHE = os.environ.get("KOTASSIUM_CACHE", "1") != "0" and not YTDLP_INPROC
+BG_FAILED = os.path.join(STATE, "cache_failed.json")
+BG_GAP = (20.0, 45.0)          # seconds between songs
+BG_QUIET = 20.0                # wait this long after the page searched or downloaded
+BG_IDLE = 120.0                # rescan period once everything is cached
+BG_RETRY = 24 * 3600           # a song that failed is tried again after this
+BG_BACKOFF = (30 * 60, 6 * 3600)  # first and longest pause after a refusal
+_RATE_MARKS = re.compile(r"429|too many requests|sign in to confirm|rate.?limit", re.I)
+_interactive_at = [0.0]
+_bg = {"state": "off" if not BG_CACHE else "starting", "current": "",
+       "missing": 0, "saved": 0, "paused_until": 0, "backoff": 0}
+_bg_lock = threading.Lock()
+
+
+def _bg_set(**kw):
+    with _bg_lock:
+        _bg.update(kw)
+
+
+def _read_failed():
+    m = _read_json(BG_FAILED)
+    return m if isinstance(m, dict) else {}
+
+
+def _write_failed(m):
+    with _lock:
+        tmp = BG_FAILED + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(m, f, separators=(",", ":"))
+        os.replace(tmp, BG_FAILED)
+
+
+def bg_status():
+    with _bg_lock:
+        st = dict(_bg)
+    st["failed"] = [{"key": k, "error": v.get("error", ""), "at": v.get("at", 0)}
+                    for k, v in sorted(_read_failed().items())]
+    return st
+
+
+def _direct_id(track):
+    """The library id a row names itself, or "" when it must be searched for."""
+    src, tid = track.get("source"), str(track.get("id") or "")
+    if not tid:
+        return ""
+    if src == "newgrounds":
+        return tid if tid.startswith("ng-") else "ng-" + tid
+    if src in ("youtube", "soundcloud", "deezer"):
+        return tid
+    return ""
+
+
+def bg_missing():
+    """Playlist songs with no file in the library, in playlist order, once each."""
+    have = library_ids()
+    ids = read_trackids()
+    seen, out = set(), []
+    for entry in playlist_sync.materialize(load_state()):
+        for t in entry.get("tracks") or []:
+            key = playlist_sync.track_key(t)
+            if key in seen:
+                continue
+            seen.add(key)
+            if (_direct_id(t) or ids.get(key)) in have:
+                continue
+            out.append(t)
+    return out
+
+
+def bg_candidates(track):
+    """Ids to try for a song, best first - the same lanes and ranking as the
+    page's findCandidates, so the file it caches is the one play would pick."""
+    direct = _direct_id(track)
+    if direct:
+        return [direct]
+    t, a = track.get("t") or "", track.get("a") or ""
+    q = (a + " " + t).strip()
+    dur = (float(track.get("ms") or 0)) / 1000
+    yt = rank_videos(yt_search(q)["results"], t, a, dur)
+    if yt:
+        return [v["id"] for v in yt[:3]]
+    ng = ng_search(q, t, a).get("results") or []
+    if ng:
+        return [ng[0]["id"]]
+    sc = rank_videos(sc_search(q).get("results") or [], t, a, dur, min_score=0.5)
+    return [v["id"] for v in sc[:2]]
+
+
+def _bg_fetch(track, vid):
+    """Download one id through the job queue, so a play of the same song at the
+    same moment shares this download instead of starting a second one."""
+    if track.get("source") == "deezer":
+        return dz_fetch(vid)
+    jid = job_start_ytdl(vid)
+    while True:
+        j = job_get(jid) or {"status": "error", "error": "job vanished"}
+        if j["status"] == "done":
+            return j["file"]
+        if j["status"] == "error":
+            raise RuntimeError(j.get("error") or "download failed")
+        time.sleep(1)
+
+
+def bg_cache_one(track):
+    """Cache one song and remember which id it was saved under. Raises
+    RateLimited when YouTube refused, RuntimeError when nothing worked."""
+    key = playlist_sync.track_key(track)
+    try:
+        ids = bg_candidates(track)
+    except RateLimited:
+        raise
+    except Exception as e:
+        raise RuntimeError("search failed: %s" % str(e)[:120]) from None
+    if not ids:
+        raise RuntimeError("no source found")
+    last = ""
+    for vid in ids:
+        try:
+            _bg_fetch(track, vid)
+        except Exception as e:
+            last = str(e)[:160]
+            if _RATE_MARKS.search(last):
+                raise RateLimited(last) from None
+            continue
+        if not _direct_id(track):
+            with _lock:
+                m = read_trackids()
+                m[key] = vid
+                write_trackids(m)
+        return vid
+    raise RuntimeError(last or "download failed")
+
+
+def bg_step(now=None):
+    """Cache at most one song and return how many seconds to wait before the
+    next step. The caller does the waiting, so a test can drive this."""
+    import random
+    now = time.time() if now is None else now
+    if _bg["paused_until"] > now:
+        _bg_set(state="paused", current="")
+        return min(_bg["paused_until"] - now, 60)
+    if jobs_active() or now - _interactive_at[0] < BG_QUIET:
+        return 2  # the page is resolving or downloading something itself
+    failed = _read_failed()
+    missing = bg_missing()
+    def due(t):
+        f = failed.get(playlist_sync.track_key(t))
+        return not f or now - f.get("at", 0) > BG_RETRY
+    todo = [t for t in missing if due(t)]
+    _bg_set(missing=len(missing))
+    if not todo:
+        _bg_set(state="idle", current="")
+        return BG_IDLE
+    track = todo[0]
+    key = playlist_sync.track_key(track)
+    _bg_set(state="working", current=key)
+    try:
+        bg_cache_one(track)
+    except RateLimited as e:
+        backoff = min(_bg.get("backoff", 0) * 2 or BG_BACKOFF[0], BG_BACKOFF[1])
+        _bg_set(state="paused", current="", backoff=backoff, paused_until=now + backoff)
+        print("[kotassium-web] cache: youtube refused (%s); pausing %d min"
+              % (str(e)[:80], backoff // 60), flush=True)
+        return min(backoff, 60)
+    except Exception as e:
+        failed[key] = {"at": int(now), "error": str(e)[:160]}
+        _write_failed(failed)
+    else:
+        if key in failed:
+            failed.pop(key)
+            _write_failed(failed)
+        with _bg_lock:
+            _bg["backoff"] = 0
+            _bg["saved"] += 1
+            _bg["missing"] = max(0, _bg["missing"] - 1)
+    _bg_set(current="")
+    return random.uniform(*BG_GAP)
+
+
+def _bg_loop():
+    while True:
+        try:
+            wait = bg_step()
+        except Exception as e:
+            print("[kotassium-web] cache loop: %s" % str(e)[:160], flush=True)
+            wait = BG_IDLE
+        time.sleep(wait)
 
 def make_server(host="0.0.0.0", port=PORT):
     """Build (but do not start) the HTTP server. Import-safe for desktop.py."""

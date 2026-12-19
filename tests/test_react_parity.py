@@ -142,28 +142,13 @@ class ReactParityTests(unittest.TestCase):
         self.assertIn("const cachedId = !track.source && cacheRef.current[key]", self.app)
         self.assertIn("knownId ? [track] : cachedId ?", self.app)
 
-    def test_background_download_is_opt_in_and_yields_to_playback(self):
-        # The whole-playlist download is a per-add choice: an unchecked box
-        # in the add-link dialog, reset every time the dialog reopens, and it
-        # only ever fires after a resolve that actually saved.
-        self.assertIn('<div className="link-opt" onClick={toggleRow}>', self.app)
-        self.assertIn('id="bgdl" type="button" className={`setting-switch ${bgDownload ? \'enabled\' : \'\'}`} role="switch" aria-checked={bgDownload}', self.app)
-        self.assertIn("setLinkOpen(true);\n    setBgDownload(false);", self.app)
-        self.assertIn("if (bgDownload) startBackgroundDownload(j.tracks || [], j.name || '');", self.app)
-        # Priority: playback and prefetch mark every search/download they
-        # start, and the background lane only starts an item when nothing is
-        # in flight - so prefetch (and anything you press play on) wins.
-        self.assertIn("while (interactiveRef.current > 0)", self.app)
-        self.assertIn("asInteractive(() => findCandidates(track))", self.app)
-        self.assertIn("asInteractive(() => downloadId(candidate.id, track.t, false))", self.app)
-        self.assertIn("const pending = asInteractive(async () => {", self.app)
-        # Pacing: strictly one background item at a time with seconds of air
-        # between items, so this lane can never burst the search/download
-        # queues into rate-limit territory.
-        self.assertIn("4000 + Math.random() * 6000", self.app)
-        self.assertIn("bgQueueRef.current.shift()", self.app)
-        self.assertNotIn("bgQueueRef.current.map", self.app)
-        self.assertIn(".link-opt", read("web/index.html"))
+    def test_background_download_is_the_servers_job(self):
+        # serve_web.bg_step caches every playlist song; the page only shows
+        # its report. A second lane in the page would double the YouTube
+        # traffic the server paces to stay clear of 429s.
+        self.assertNotIn("startBackgroundDownload", self.app)
+        self.assertNotIn('id="bgdl"', self.app)
+        self.assertIn("bgCacheText(stats.bg)", self.app)
 
     def test_bottom_volume_icon_is_close_to_a_longer_slider(self):
         css = read("web/index.html")
@@ -382,13 +367,6 @@ class ReactParityTests(unittest.TestCase):
         self.assertEqual(self.app.count("else if (st.error || st.state === 'error')"), 2)
         # A rejected check used to leave the same message behind for ever.
         self.assertIn("setUpdateMessage('could not check for updates')", self.app)
-
-    def test_warm_up_lane_is_handed_a_function_not_a_promise(self):
-        # asInteractive(fn) awaits fn(). Invoking the arrow at the call site
-        # (`asInteractive((async () => {...})())`) passed a promise instead, so
-        # every prefetch job resolved to "fn is not a function".
-        self.assertNotIn('asInteractive((async', self.app)
-        self.assertIn('asInteractive(async () => {', self.app)
 
     def test_window_list_positions_rows_without_resizing_spacers(self):
         # Resizing a top spacer while unmounting a flow sibling above the

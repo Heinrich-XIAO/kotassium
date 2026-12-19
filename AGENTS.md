@@ -267,6 +267,25 @@ exactly one of these lines as the message's last line:
   slots to the last finished song's radio. Song ends call `next()` directly.
   Only buttons and media keys go through `skip()`, so an automatic advance is
   never counted as a rejection.
+- **Every playlist song is downloaded ahead of play, by the server.**
+  `bg_step` in `serve_web.py` (started from `sync_boot`, desktop only - off
+  under `KOTASSIUM_YTDLP=inproc` and with `KOTASSIUM_CACHE=0`) takes the first
+  playlist song with no file, picks it with the same lanes and `rank_videos`
+  ranking as the page's `findCandidates`, downloads it through the job queue
+  and records the pairing in `trackids.json`. Pacing is the feature: one song
+  at a time, 20-45 s apart, never while the page has searched or downloaded in
+  the last 20 s, and a 429 or bot check (from `yt_search`, which raises
+  `RateLimited` instead of returning no results, or from yt-dlp) pauses it
+  30 min, doubling to 6 h. A song nothing can be found for goes in
+  `webstate/cache_failed.json`, is retried a day later, and Settings → Storage
+  lists the count from `GET /api/cache`'s `bg`. Do not add a second download
+  lane to the page: it doubles the traffic this paces.
+- **Tests never touch `~/Music/Kotassium`.** Module-level paths in
+  `serve_web.py` (`TRACKIDS`, `LINKS`, `BG_FAILED`, ...) are fixed from
+  `KOTASSIUM_LIB` at import, so patching `serve_web.LIB` alone leaves them on
+  the real library - that is how a test run emptied the real `trackids.json`.
+  Patch every path a test writes, and run the suite through
+  `tools/agent-preflight.sh`, which points `KOTASSIUM_LIB` at a temp folder.
 - The page reports now-playing to `POST /api/nowplaying`; `desktop.py` polls it
   for MPRIS and notifications. Media keys/MPRIS are Linux-only.
 - Desktop binds `127.0.0.1`. `--lan` / `--host 0.0.0.0` is the only way to
