@@ -1458,6 +1458,18 @@ function App() {
       navigator.mediaSession.setActionHandler('nexttrack', () => skip()); navigator.mediaSession.setActionHandler('previoustrack', () => previous());
     } catch {}
   }, [togglePlay, skip, previous]);
+  // The desktop shell's media keys (MPRIS on Linux) arrive through
+  // evaluate_js as `kotassium.<name>()`; tests/test_react_parity.py checks
+  // that every name desktop.py sends is defined here.
+  useEffect(() => {
+    window.kotassium = {
+      toggle: togglePlay,
+      play: () => { if (audioRef.current?.src) audioRef.current.play().catch(() => {}); else togglePlay(); },
+      pause: () => audioRef.current?.pause(),
+      next: skip,
+      previous,
+    };
+  }, [togglePlay, skip, previous]);
   useEffect(() => {
     const onKeyDown = (event) => {
       const focus = document.activeElement;

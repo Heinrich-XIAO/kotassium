@@ -40,6 +40,9 @@ import updater
 STATE = serve_web.STATE
 WIN_FILE = os.path.join(STATE, "window.json")
 LOCK_FILE = os.path.join(STATE, "desktop.lock")
+# MPRIS command -> method of the page's window.kotassium.
+MEDIA_KEYS = {"playpause": "toggle", "play": "play", "pause": "pause",
+              "next": "next", "previous": "previous", "stop": "pause"}
 DEFAULT_PORT = serve_web.PORT
 DEFAULT_SIZE = (1200, 800)
 MIN_SIZE = (900, 600)
@@ -367,8 +370,10 @@ def show_window(port=None, dev=False, notify_tracks=True, on_start=None, url=Non
         cmds.put(name)
 
     def control_worker():
-        js = {"playpause": "toggle()", "play": "AU.play()", "pause": "AU.pause()",
-              "next": "nx()", "previous": "pv()", "stop": "AU.pause()"}
+        # The page's window.kotassium (web/app.jsx). Names that do not exist
+        # there fail silently in evaluate_js, which is how media keys stayed
+        # bound to the old page's nx()/pv() long after it was gone.
+        js = {name: "window.kotassium&&kotassium.%s()" % fn for name, fn in MEDIA_KEYS.items()}
         while True:
             name = cmds.get()
             code = js.get(name)

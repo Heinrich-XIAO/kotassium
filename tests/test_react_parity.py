@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import re
@@ -54,6 +55,19 @@ class ReactParityTests(unittest.TestCase):
         self.assertIn("const order = [first, ...shuffledExcept(fresh.length, 0).map((index) => first + index)]", body)
         self.assertIn("playIndex(first, [...queue, ...fresh], playingPlaylist, false, order)", body)
         self.assertIn("fillPool(seed)", body)
+
+    def test_desktop_media_keys_call_methods_the_page_defines(self):
+        # MPRIS commands reach the page as `kotassium.<name>()`. They were
+        # bound to the old page's nx()/pv() and did nothing for months,
+        # because evaluate_js swallows the ReferenceError.
+        src = read("desktop.py")
+        keys = re.search(r"MEDIA_KEYS = (\{.*?\})", src, re.S).group(1)
+        names = set(ast.literal_eval(keys).values())
+        api = self.app.split("window.kotassium = {", 1)[1].split("};", 1)[0]
+        defined = set(re.findall(r"^\s*(\w+)(?::|,)", api, re.M))
+        self.assertTrue(names, keys)
+        self.assertLessEqual(names, defined)
+        self.assertIn('"window.kotassium&&kotassium.%s()" % fn', src)
 
     def test_smart_shuffle_mixes_picks_in_and_learns_from_skips(self):
         # Picks are dealt into the shuffle order every few songs, not only
