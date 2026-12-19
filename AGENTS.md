@@ -256,6 +256,17 @@ exactly one of these lines as the message's last line:
   YouTube's own order for the visible result list. `tests/test_search_rank.py`
   pins this on the ASGORE payload that produced the report; tune the weights
   against it and the probe songs, never by nudging a single case.
+- **Smart shuffle learns from the listener.** It deals a Spotify-radio pick
+  into the shuffle order after every `PICK_EVERY` (3) of the queue's own
+  songs, rather than waiting for the queue to run out. Next pressed by hand
+  (`skip`, not `next`) in the first `SKIP_SECS` (30 s) is a "no": it is
+  stored in `webstate/skips.json` (`/api/skips`, 90-day expiry), drops the
+  picks that song seeded, and it never seeds or returns as a pick. A song that
+  ends is a "yes" and joins the seeds (`kot_smart_liked`), and finishing a
+  song also clears its skip. Two early skips in a row hand the next three
+  slots to the last finished song's radio. Song ends call `next()` directly.
+  Only buttons and media keys go through `skip()`, so an automatic advance is
+  never counted as a rejection.
 - The page reports now-playing to `POST /api/nowplaying`; `desktop.py` polls it
   for MPRIS and notifications. Media keys/MPRIS are Linux-only.
 - Desktop binds `127.0.0.1`. `--lan` / `--host 0.0.0.0` is the only way to

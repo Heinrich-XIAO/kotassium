@@ -212,6 +212,9 @@ YTDLP_INPROC = (os.environ.get("KOTASSIUM_YTDLP") == "inproc"
 YT_AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 LINKS = os.path.join(STATE, "links.json")
 TRACKIDS = os.path.join(STATE, "trackids.json")
+SKIPS = os.path.join(STATE, "skips.json")
+# A skip stops counting after this long: tastes drift back too.
+SKIP_TTL = 90 * 86400
 _lock = threading.RLock()
 
 _procs = set()
@@ -481,6 +484,39 @@ def write_trackids(data):
         with open(tmp, "w") as f:
             json.dump(data, f, separators=(",", ":"))
         os.replace(tmp, TRACKIDS)
+
+
+def read_skips():
+    """Songs skipped early, "title|artist" -> {"n": times, "at": last epoch s}.
+
+    Smart shuffle keeps these out of its picks and never seeds from them, so a
+    song rejected yesterday does not come back today. Kept next to the library
+    rather than in localStorage for the same reason as trackids.json.
+    """
+    with _lock:
+        try:
+            m = json.load(open(SKIPS))
+        except Exception:
+            return {}
+    return m if isinstance(m, dict) else {}
+
+
+def note_skip(key, finished, now=None):
+    """Record an early skip of `key`, or forget its skips once it was played
+    to the end. Expired entries are dropped on every write."""
+    now = time.time() if now is None else now
+    with _lock:
+        m = {k: v for k, v in read_skips().items()
+             if isinstance(v, dict) and now - float(v.get("at") or 0) < SKIP_TTL}
+        if finished:
+            m.pop(key, None)
+        else:
+            e = m.get(key) or {}
+            m[key] = {"n": int(e.get("n") or 0) + 1, "at": int(now)}
+        tmp = SKIPS + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(m, f, separators=(",", ":"))
+        os.replace(tmp, SKIPS)
 
 
 def library_ids():
@@ -1981,6 +2017,16 @@ def handle_post(path, params, raw, hdr):
                     m[key] = tid
             write_trackids(m)
         return 200, "application/json", b'{"ok":true}', None, False
+    if path == "/api/skips":
+        try:
+            j = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return 400, "application/json", b'{"error":"bad_json"}', None, False
+        key = str(j.get("key") or "")[:400] if isinstance(j, dict) else ""
+        if "|" not in key or len(key) < 3:
+            return 400, "application/json", b'{"error":"bad_request"}', None, False
+        note_skip(key, bool(j.get("finished")))
+        return 200, "application/json", b'{"ok":true}', None, False
     if path == "/api/cache/clear":
         j = _sync_body(raw) or {}
         keep = j.get("keep") if isinstance(j.get("keep"), list) else []
@@ -2284,6 +2330,11 @@ def handle(path, params, hdr):
         have = library_ids()
         known = {k: v for k, v in read_trackids().items() if v in have}
         return 200, "application/json", json.dumps(known).encode(), None, False
+    if path == "/api/skips":
+        now = time.time()
+        fresh = {k: v for k, v in read_skips().items()
+                 if isinstance(v, dict) and now - float(v.get("at") or 0) < SKIP_TTL}
+        return 200, "application/json", json.dumps(fresh).encode(), None, False
     if path == "/api/cover/index":
         # The page keeps its url -> file map in memory only, so every reload
         # used to re-learn each thumbnail from the remote CDN - and a view

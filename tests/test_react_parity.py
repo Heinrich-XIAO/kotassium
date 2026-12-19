@@ -53,7 +53,24 @@ class ReactParityTests(unittest.TestCase):
         body = self.app.split("const fetchSmartShuffle = useCallback", 1)[1].split("  const next = useCallback", 1)[0]
         self.assertIn("const order = [first, ...shuffledExcept(fresh.length, 0).map((index) => first + index)]", body)
         self.assertIn("playIndex(first, [...queue, ...fresh], playingPlaylist, false, order)", body)
-        self.assertIn("/api/recommend", body)
+        self.assertIn("fillPool(seed)", body)
+
+    def test_smart_shuffle_mixes_picks_in_and_learns_from_skips(self):
+        # Picks are dealt into the shuffle order every few songs, not only
+        # once the queue runs out, and never include a remembered skip.
+        pool = self.app.split("const fillPool = useCallback", 1)[1].split("  const smartSeed", 1)[0]
+        self.assertIn("/api/recommend", pool)
+        self.assertIn("skipsRef.current[key]", pool)
+        self.assertIn("setShuffleOrder([...shuffleOrder.slice(0, shufflePos), at, ...shuffleOrder.slice(shufflePos)])", self.app)
+        # Next by hand is a skip early on and is remembered on the server;
+        # a song that ends is a seed.
+        skip = self.app.split("const skip = useCallback", 1)[1].split("  const togglePlay", 1)[0]
+        self.assertIn("if (at >= SKIP_SECS)", skip)
+        self.assertIn("postJSON('/api/skips', { key })", skip)
+        self.assertIn("if (streakRef.current >= 2)", skip)
+        self.assertIn("noteFinished(queue[currentIndex]);", self.app)
+        self.assertIn("onClick={skip}", self.app)
+        self.assertIn("setActionHandler('nexttrack', () => skip())", self.app)
 
     def test_smart_shuffle_is_the_third_state_of_the_shuffle_button(self):
         self.assertIn("const nextMode = (shuffleMode + 1) % 3", self.app)

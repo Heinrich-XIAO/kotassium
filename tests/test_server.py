@@ -313,6 +313,59 @@ class CoverIndexTests(unittest.TestCase):
             serve_web._fails.clear()
 
 
+class SkipTests(unittest.TestCase):
+    """/api/skips remembers songs skipped early, so smart shuffle never deals
+    a rejected song back or seeds from it - across reloads and devices."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = serve_web.SKIPS
+        cls.tmp = tempfile.mkdtemp(prefix="kot-skips-")
+        serve_web.SKIPS = os.path.join(cls.tmp, "skips.json")
+        cls.srv = serve_web.make_server("127.0.0.1", 0)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        serve_web.SKIPS = cls._saved
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def req(self, method, path, body=None):
+        headers = {"Origin": "http://127.0.0.1:%d" % self.port}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request(method, path, body=body, headers=headers)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def post(self, body):
+        return self.req("POST", "/api/skips", json.dumps(body).encode())[0]
+
+    def get(self):
+        return json.loads(self.req("GET", "/api/skips")[1])
+
+    def test_skip_counts_and_finish_forgets(self):
+        self.assertEqual(self.post({"key": "Song|Artist"}), 200)
+        self.assertEqual(self.post({"key": "Song|Artist"}), 200)
+        self.assertEqual(self.get()["Song|Artist"]["n"], 2)
+        self.assertEqual(self.post({"key": "Song|Artist", "finished": True}), 200)
+        self.assertNotIn("Song|Artist", self.get())
+
+    def test_old_skips_expire(self):
+        serve_web.note_skip("Old|One", False, now=time.time() - serve_web.SKIP_TTL - 10)
+        self.assertNotIn("Old|One", self.get())
+
+    def test_rejects_keys_that_are_not_title_artist(self):
+        self.assertEqual(self.post({"key": "nobar"}), 400)
+        self.assertEqual(self.req("POST", "/api/skips", b"not json")[0], 400)
+
+
 class TrackIdTests(unittest.TestCase):
     """/api/trackids keeps the title|artist -> id map next to the library.
 
@@ -389,9 +442,12 @@ class TrackIdTests(unittest.TestCase):
 
 class SongCacheTests(unittest.TestCase):
     def setUp(self):
-        self._saved = serve_web.LIB
+        # TRACKIDS is fixed from LIB at import, so patching LIB alone left
+        # cache_clear() rewriting the real ~/Music/Kotassium map.
+        self._saved = (serve_web.LIB, serve_web.TRACKIDS)
         self.tmp = tempfile.mkdtemp(prefix="kot-cache-")
         serve_web.LIB = self.tmp
+        serve_web.TRACKIDS = os.path.join(self.tmp, "webstate", "trackids.json")
         for name in ("aaa111.mp3", "aaa111_preview.mp3", "bbb222.m4a",
                      "ccc333.webm", "ccc333_preview.webm", ".yt_ddd444.webm",
                      "notes.txt"):
@@ -402,7 +458,7 @@ class SongCacheTests(unittest.TestCase):
             f.write("[]")
 
     def tearDown(self):
-        serve_web.LIB = self._saved
+        serve_web.LIB, serve_web.TRACKIDS = self._saved
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_stats_count_tracks_and_bytes(self):
@@ -410,15 +466,10 @@ class SongCacheTests(unittest.TestCase):
         self.assertEqual((st["tracks"], st["bytes"]), (3, 50))
 
     def test_clear_forgets_pairings_except_the_playing_track(self):
-        saved = serve_web.TRACKIDS
-        serve_web.TRACKIDS = os.path.join(self.tmp, "webstate", "trackids.json")
-        try:
-            serve_web.write_trackids({"ASGORE|Toby Fox": "aaa111", "Playing|A": "ccc333"})
-            serve_web.cache_clear(keep=["ccc333"])
-            with open(serve_web.TRACKIDS) as f:
-                self.assertEqual(json.load(f), {"Playing|A": "ccc333"})
-        finally:
-            serve_web.TRACKIDS = saved
+        serve_web.write_trackids({"ASGORE|Toby Fox": "aaa111", "Playing|A": "ccc333"})
+        serve_web.cache_clear(keep=["ccc333"])
+        with open(serve_web.TRACKIDS) as f:
+            self.assertEqual(json.load(f), {"Playing|A": "ccc333"})
 
     def test_clear_removes_audio_and_spares_the_rest(self):
         st = serve_web.cache_clear(keep=["ccc333"])

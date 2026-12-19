@@ -575,8 +575,9 @@ function App() {
     try { localStorage.setItem('kot_last_playlist', playingPlaylist); } catch {}
   }, [playingPlaylist]);
   const [notifyTrackChanges, setNotifyTrackChanges] = useState(() => { try { return localStorage.getItem('kot_notify_track_changes') !== '0'; } catch { return true; } });
-  // 0 off, 1 shuffle, 2 smart shuffle: shuffle that, once the shuffled queue
-  // is played out, adds the playing song's radio instead of starting over.
+  // 0 off, 1 shuffle, 2 smart shuffle: shuffle that mixes a recommended song
+  // in after every few of yours and steers those picks by what you skip and
+  // what you play to the end (see the smart shuffle block below).
   const [shuffleMode, setShuffleMode] = useState(() => { try { const mode = Number(localStorage.getItem('kot_shuf')); return mode === 1 || mode === 2 ? mode : 0; } catch { return 0; } });
   const shuffle = shuffleMode > 0, smartShuffle = shuffleMode === 2;
   const [repeat, setRepeat] = useState(() => { try { const value = localStorage.getItem('kot_repeat'); return value === null ? 1 : Number(value); } catch { return 1; } });
@@ -968,31 +969,109 @@ function App() {
     startQueue(playlist, view.name || '', index);
   }, [playlist, view, shuffle, startQueue, links]);
 
+  // Smart shuffle. A song skipped in its first SKIP_SECS is a "no": it is
+  // remembered on the server (/api/skips), never seeds a pick and never comes
+  // back as one, and the picks it seeded are dropped. A song played to the end
+  // is a "yes" and becomes a seed. Picks are Spotify radios of those seeds,
+  // dealt into the shuffle order after every PICK_EVERY songs of yours; two
+  // early skips in a row hand the next few slots to the last song you finished.
+  const SKIP_SECS = 30, PICK_EVERY = 3, LIKED_MAX = 12;
+  const skipsRef = useRef({});
+  const likedRef = useRef((() => { try { const v = JSON.parse(localStorage.getItem('kot_smart_liked') || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } })());
+  const poolRef = useRef([]);
+  const sinceRecRef = useRef(0);
+  const forceRef = useRef(0);
+  const streakRef = useRef(0);
+  const countedEpochRef = useRef(-1);
+  const [poolVersion, setPoolVersion] = useState(0);
+  useEffect(() => { API('/api/skips').then((m) => { if (m && typeof m === 'object') skipsRef.current = m; }).catch(() => {}); }, []);
+  const skippedArtists = () => {
+    const count = {};
+    Object.keys(skipsRef.current).forEach((key) => { const artist = key.split('|')[1] || ''; if (artist) count[artist] = (count[artist] || 0) + 1; });
+    return count;
+  };
   const smartLoadingRef = useRef(false);
-  const fetchSmartShuffle = useCallback(async () => {
-    if (smartLoadingRef.current) return true;
-    const seed = queue[currentIndex];
-    if (!seed) return false;
+  const fillPool = useCallback(async (seed, replace = false) => {
+    if (!seed || smartLoadingRef.current) return false;
     smartLoadingRef.current = true;
-    const epoch = playbackEpoch.current;
     try {
       const response = await API(`/api/recommend?t=${encodeURIComponent(seed.t || '')}&a=${encodeURIComponent(seed.a || '')}`);
-      if (epoch !== playbackEpoch.current) return true;
-      const additions = (response.results || []).map((track) => ({ t: track.title, a: track.artist, ms: (track.dur || 0) * 1000, cover: track.cover || '', album: track.album || '' }));
-      const seen = new Set(queue.map(trackKey));
-      const fresh = additions.filter((track) => !seen.has(trackKey(track)) && seen.add(trackKey(track)));
-      if (fresh.length) {
-        toast(`Smart shuffle added ${fresh.length} ${fresh.length === 1 ? 'song' : 'songs'}`);
-        const first = queue.length;
-        const order = [first, ...shuffledExcept(fresh.length, 0).map((index) => first + index)];
-        playIndex(first, [...queue, ...fresh], playingPlaylist, false, order);
-        return true;
-      }
-      toast(response.error ? 'Smart shuffle found nothing like this song' : 'Smart shuffle found nothing new');
-    } catch { toast('Smart shuffle failed'); }
+      const seedKey = trackKey(seed);
+      const artists = skippedArtists();
+      const seen = new Set([...queue, ...(replace ? [] : poolRef.current)].map(trackKey));
+      const picks = (response.results || [])
+        .map((track) => ({ t: track.title, a: track.artist, ms: (track.dur || 0) * 1000, cover: track.cover || '', album: track.album || '', rec: true, seed: seedKey }))
+        .filter((track) => { const key = trackKey(track); if (seen.has(key) || skipsRef.current[key] || (artists[track.a] || 0) >= 2) return false; seen.add(key); return true; });
+      const order = shuffledExcept(picks.length, -1);
+      poolRef.current = [...order.map((index) => picks[index]), ...(replace ? [] : poolRef.current)];
+      setPoolVersion((v) => v + 1);
+      return picks.length > 0;
+    } catch { return false; }
     finally { smartLoadingRef.current = false; }
-    return false;
-  }, [queue, currentIndex, toast, playingPlaylist, playIndex]);
+  }, [queue]);
+  // Seed from a recent song you finished, else the one playing (unless it was
+  // just rejected).
+  const smartSeed = useCallback(() => {
+    const liked = likedRef.current.filter((track) => !skipsRef.current[trackKey(track)]).slice(-5);
+    if (liked.length) return liked[Math.floor(Math.random() * liked.length)];
+    const current = queue[currentIndex];
+    return current && !skipsRef.current[trackKey(current)] ? current : null;
+  }, [queue, currentIndex]);
+  // A new playlist is a new mood: start its picks from scratch.
+  useEffect(() => { poolRef.current = []; forceRef.current = 0; sinceRecRef.current = 0; streakRef.current = 0; }, [playingPlaylist]);
+  // Count songs since the last pick, once per started song.
+  useEffect(() => {
+    const track = queue[currentIndex];
+    if (!track || countedEpochRef.current === playbackEpoch.current) return;
+    countedEpochRef.current = playbackEpoch.current;
+    if (track.rec) { sinceRecRef.current = 0; forceRef.current = Math.max(0, forceRef.current - 1); } else sinceRecRef.current += 1;
+  }, [queue, currentIndex]);
+  // Deal the next pick into the slot after the playing song when one is due.
+  useEffect(() => {
+    if (!smartShuffle || currentIndex < 0) return;
+    if (poolRef.current.length < 2 && !smartLoadingRef.current) fillPool(smartSeed());
+    const upcoming = shuffleOrder[shufflePos];
+    if (upcoming === undefined || queue[upcoming]?.rec || queue[currentIndex]?.rec && !forceRef.current) return;
+    if (!forceRef.current && sinceRecRef.current < PICK_EVERY) return;
+    const inQueue = new Set(queue.map(trackKey));
+    while (poolRef.current.length && inQueue.has(trackKey(poolRef.current[0]))) poolRef.current.shift();
+    const pick = poolRef.current.shift();
+    if (!pick) return;
+    const at = queue.length;
+    setQueue([...queue, pick]);
+    setShuffleOrder([...shuffleOrder.slice(0, shufflePos), at, ...shuffleOrder.slice(shufflePos)]);
+  }, [smartShuffle, queue, currentIndex, shuffleOrder, shufflePos, poolVersion, fillPool, smartSeed]);
+  const noteFinished = useCallback((track) => {
+    if (!track) return;
+    const key = trackKey(track);
+    streakRef.current = 0;
+    likedRef.current = [...likedRef.current.filter((item) => trackKey(item) !== key), { t: track.t, a: track.a }].slice(-LIKED_MAX);
+    try { localStorage.setItem('kot_smart_liked', JSON.stringify(likedRef.current)); } catch {}
+    if (skipsRef.current[key]) {
+      delete skipsRef.current[key];
+      postJSON('/api/skips', { key, finished: true }).catch(() => {});
+    }
+  }, []);
+  // Queue ran out: append a whole batch of picks rather than dealing the same
+  // queue again.
+  const fetchSmartShuffle = useCallback(async () => {
+    const epoch = playbackEpoch.current;
+    if (!poolRef.current.length) {
+      const seed = smartSeed();
+      if (!seed) return false;
+      if (!await fillPool(seed)) { toast('Smart shuffle found nothing new'); return false; }
+    }
+    if (epoch !== playbackEpoch.current) return true;
+    const seen = new Set(queue.map(trackKey));
+    const fresh = poolRef.current.filter((track) => !seen.has(trackKey(track)) && seen.add(trackKey(track)));
+    poolRef.current = [];
+    if (!fresh.length) { toast('Smart shuffle found nothing new'); return false; }
+    toast(`Smart shuffle added ${fresh.length} ${fresh.length === 1 ? 'song' : 'songs'}`);
+    const first = queue.length;
+    const order = [first, ...shuffledExcept(fresh.length, 0).map((index) => first + index)];
+    playIndex(first, [...queue, ...fresh], playingPlaylist, false, order);
+    return true;
+  }, [queue, toast, playingPlaylist, playIndex, fillPool, smartSeed]);
   const next = useCallback(async () => {
     if (!queue.length) return;
     if (repeat === 2) { playIndex(currentIndex); return; }
@@ -1007,6 +1086,36 @@ function App() {
     }
   }, [queue, chooseNext, repeat, playingPlaylist, playIndex, currentIndex, shuffle, smartShuffle, fetchSmartShuffle]);
 
+  // Next pressed by the listener (button, media key), as opposed to a song
+  // ending. Early on it is a skip; near the end it counts as finished.
+  const skip = useCallback(() => {
+    const audio = audioRef.current;
+    const track = queue[currentIndex];
+    const at = audio?.currentTime || 0;
+    const length = audio?.duration || (track?.ms || 0) / 1000;
+    if (!track) { next(); return; }
+    if (length && at >= length * 0.9) { noteFinished(track); next(); return; }
+    if (at >= SKIP_SECS) { streakRef.current = 0; next(); return; }
+    const key = trackKey(track);
+    skipsRef.current[key] = { n: (skipsRef.current[key]?.n || 0) + 1, at: Math.floor(Date.now() / 1000) };
+    postJSON('/api/skips', { key }).catch(() => {});
+    likedRef.current = likedRef.current.filter((item) => trackKey(item) !== key);
+    try { localStorage.setItem('kot_smart_liked', JSON.stringify(likedRef.current)); } catch {}
+    if (!smartShuffle || repeat === 2) { next(); return; }
+    streakRef.current += 1;
+    // Whatever this song seeded - and, for a pick, whatever its own seed
+    // seeded - is the same "no".
+    const bad = new Set([key, track.rec ? track.seed : null].filter(Boolean));
+    poolRef.current = poolRef.current.filter((item) => !bad.has(item.seed));
+    if (streakRef.current >= 2) {
+      const last = likedRef.current[likedRef.current.length - 1];
+      if (last) { poolRef.current = []; forceRef.current = 3; fillPool(last, true); }
+    }
+    const rest = shuffleOrder.slice(shufflePos).filter((index) => !(queue[index]?.rec && bad.has(queue[index].seed)));
+    if (rest.length && rest.length !== shuffleOrder.length - shufflePos) { playIndex(rest[0], queue, playingPlaylist, false, rest); return; }
+    next();
+  }, [queue, currentIndex, next, noteFinished, smartShuffle, repeat, shuffleOrder, shufflePos, playIndex, playingPlaylist, fillPool]);
+
   const togglePlay = useCallback(() => {
     const audio = audioRef.current;
     if (!audio?.src) { if (queue.length) playIndex(Math.max(0, currentIndex)); return; }
@@ -1017,7 +1126,7 @@ function App() {
     const nextMode = (shuffleMode + 1) % 3;
     setShuffleMode(nextMode);
     try { localStorage.setItem('kot_shuf', String(nextMode)); } catch {}
-    if (nextMode === 2) { toast('Smart shuffle on: adds similar songs when the queue runs out'); return; }
+    if (nextMode === 2) { toast('Smart shuffle on: mixes in similar songs and learns from your skips'); return; }
     const nextShuffle = nextMode === 1;
     warmedPlaylists.current.clear();
     prefetchJobsRef.current.clear();
@@ -1323,13 +1432,14 @@ function App() {
     };
     const onEnded = () => {
       if (repeat === 2) { audio.currentTime = 0; audio.play(); return; }
+      noteFinished(queue[currentIndex]);
       next();
     };
     const onError = () => { if (audio.currentSrc) toast('Audio source could not be played'); };
     audio.addEventListener('play', onPlay); audio.addEventListener('pause', onPause);
     audio.addEventListener('loadedmetadata', onMeta); audio.addEventListener('ended', onEnded); audio.addEventListener('error', onError);
     return () => { audio.removeEventListener('play', onPlay); audio.removeEventListener('pause', onPause); audio.removeEventListener('loadedmetadata', onMeta); audio.removeEventListener('ended', onEnded); audio.removeEventListener('error', onError); };
-  }, [queue, currentIndex, repeat, next, playTrack, startResolvedTrack, shufflePos, shuffleOrder, rememberId]);
+  }, [queue, currentIndex, repeat, next, noteFinished, playTrack, startResolvedTrack, shufflePos, shuffleOrder, rememberId]);
 
   useEffect(() => {
     if (!currentTrack) return undefined;
@@ -1407,9 +1517,9 @@ function App() {
     if (!('mediaSession' in navigator)) return;
     try {
       navigator.mediaSession.setActionHandler('play', () => { if (audioRef.current) audioRef.current.play().catch(() => {}); }); navigator.mediaSession.setActionHandler('pause', () => audioRef.current?.pause());
-      navigator.mediaSession.setActionHandler('nexttrack', () => next()); navigator.mediaSession.setActionHandler('previoustrack', () => previous());
+      navigator.mediaSession.setActionHandler('nexttrack', () => skip()); navigator.mediaSession.setActionHandler('previoustrack', () => previous());
     } catch {}
-  }, [togglePlay, next, previous]);
+  }, [togglePlay, skip, previous]);
   useEffect(() => {
     const onKeyDown = (event) => {
       const focus = document.activeElement;
@@ -1820,7 +1930,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
   const repeatButton = (fullscreen = false) => <button id={fullscreen ? 'fsRepeat' : 'repeatb'} className={`aicon ${repeat ? 'on' : ''}`} aria-pressed={repeat !== 0} onClick={toggleRepeat} data-tooltip={`Repeat ${repeat === 0 ? 'off' : repeat === 1 ? 'all' : 'one'}`} aria-label={`Repeat ${repeat === 0 ? 'off' : repeat === 1 ? 'all' : 'one'}`}>{repeat === 2 ? <Repeat1 size={fullscreen ? 24 : 20} strokeWidth={2}/> : <Repeat size={fullscreen ? 24 : 20} strokeWidth={2}/>}</button>;
   const shuffleLabel = ['Shuffle off', 'Shuffle on', 'Smart shuffle'][shuffleMode];
   const shuffleButton = (id, size) => <button id={id} className={`aicon ${shuffle ? 'on' : ''}`} aria-pressed={shuffle} onClick={toggleShuffle} data-tooltip={shuffleLabel} aria-label={smartShuffle ? 'Smart shuffle' : 'Shuffle'}><Icon name={smartShuffle ? 'smartShuffle' : 'shuffle'} size={size}/></button>;
-  const controls = (fullscreen = false) => <div className={fullscreen ? 'fs-controls' : ''} id={fullscreen ? 'fsBtns' : 'btns'}>{shuffleButton(fullscreen ? 'fsShuf' : 'shufb', fullscreen ? 24 : 20)}<button id={fullscreen ? 'fsprev' : 'prevb'} className="aicon" onClick={previous} disabled={!currentTrack || (currentIndex <= 0 && !(repeat === 1 && queue.length > 1))} data-tooltip="Previous" aria-label="Previous"><Icon name="prev" size={fullscreen ? 24 : 20}/></button><button id={fullscreen ? 'fsPlay' : 'playb'} className={fullscreen ? 'fs-play' : ''} onClick={togglePlay} disabled={!currentTrack} data-tooltip={paused ? 'Play' : 'Pause'} aria-label={paused ? 'Play' : 'Pause'}><Icon name={paused ? 'play' : 'pause'} size={fullscreen ? 24 : 20}/></button><button id={fullscreen ? 'fsnext' : 'nextb'} className="aicon" onClick={next} data-tooltip="Next" aria-label="Next" disabled={!currentTrack || (nextIndex < 0 && !smartShuffle)}><Icon name="next" size={fullscreen ? 24 : 20}/></button>{repeatButton(fullscreen)}</div>;
+  const controls = (fullscreen = false) => <div className={fullscreen ? 'fs-controls' : ''} id={fullscreen ? 'fsBtns' : 'btns'}>{shuffleButton(fullscreen ? 'fsShuf' : 'shufb', fullscreen ? 24 : 20)}<button id={fullscreen ? 'fsprev' : 'prevb'} className="aicon" onClick={previous} disabled={!currentTrack || (currentIndex <= 0 && !(repeat === 1 && queue.length > 1))} data-tooltip="Previous" aria-label="Previous"><Icon name="prev" size={fullscreen ? 24 : 20}/></button><button id={fullscreen ? 'fsPlay' : 'playb'} className={fullscreen ? 'fs-play' : ''} onClick={togglePlay} disabled={!currentTrack} data-tooltip={paused ? 'Play' : 'Pause'} aria-label={paused ? 'Play' : 'Pause'}><Icon name={paused ? 'play' : 'pause'} size={fullscreen ? 24 : 20}/></button><button id={fullscreen ? 'fsnext' : 'nextb'} className="aicon" onClick={skip} data-tooltip="Next" aria-label="Next" disabled={!currentTrack || (nextIndex < 0 && !smartShuffle)}><Icon name="next" size={fullscreen ? 24 : 20}/></button>{repeatButton(fullscreen)}</div>;
   const volumeRow = (full = false) => <div id={full ? 'fsVol' : undefined} className={full ? 'fs-volume' : 'volume-row'}><button className="aicon" onClick={toggleVolume} data-tooltip={muted ? 'Unmute' : 'Mute'} aria-label={muted ? 'Unmute' : 'Mute'} aria-pressed={muted}><span id={full ? 'volIcon2' : 'volIcon'}>{icon('volume', full ? 24 : 20)}</span></button><div className={full ? 'fs-volume-bar' : ''} id={full ? 'fsVolBar' : 'vol'} {...volumeHandlers()} role="slider" tabIndex={0} aria-label="Volume level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((muted ? 0 : Math.sqrt(volume)) * 100)} aria-valuetext={`${Math.round((muted ? 0 : Math.sqrt(volume)) * 100)}%`} onKeyDown={(event) => {
     const now = (muted ? 0 : Math.sqrt(volume)) * 100;
     const to = { ArrowRight: now + 5, ArrowUp: now + 5, ArrowLeft: now - 5, ArrowDown: now - 5, PageUp: now + 20, PageDown: now - 20, Home: 0, End: 100 }[event.key];
