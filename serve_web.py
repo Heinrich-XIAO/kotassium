@@ -1177,14 +1177,35 @@ def ng_fetch(vid, progress=None):
         raise RuntimeError("newgrounds download failed")
     return name
 
-def dl_file(src, tid, url):
-    f = os.path.join(LIB, tid + ".mp3")
+def dz_fetch(tid):
+    """Cache a Deezer track's 30s preview in the library as <id>.mp3 and
+    return its file name. The preview's CDN URL is signed and expires within
+    weeks, so it is looked up from the track id on every fetch - never taken
+    from the URL a playlist saved when the track was added, which is what made
+    an old Deezer row fail with a bare "Playback could not start"."""
+    if not re.fullmatch(r"\d+", tid or ""):
+        raise ValueError("bad deezer id")
+    name = tid + ".mp3"
+    f = os.path.join(LIB, name)
     if os.path.exists(f):
-        return f
+        return name
+    _, body = follow("https://api.deezer.com/track/" + tid)
+    j = json.loads(body)
+    if j.get("error"):
+        raise RuntimeError("deezer: " + str(j["error"].get("message") or j["error"]))
+    url = j.get("preview")
+    if not url:
+        raise RuntimeError("deezer has no preview for this track")
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as r, open(f, "wb") as out:
-        out.write(r.read())
-    return f
+    tmp = f + ".part"
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as out:
+            shutil.copyfileobj(r, out)
+        os.replace(tmp, f)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return name
 
 def _make_preview(out, vid):
     """A 5s clip so playback starts instantly. Needs ffmpeg; without it the
@@ -2108,8 +2129,11 @@ def handle(path, params, hdr):
     if path == "/api/play":
         src, tid = one("src"), one("id")
         if src == "deezer":
-            f = dl_file("deezer", tid, one("preview"))
-            return 200, "audio/mpeg", open(f, "rb").read(), None, False
+            try:
+                name = dz_fetch(tid)
+            except Exception as e:
+                return 502, "text/plain", str(e)[:200].encode(), None, False
+            return 302, None, b"", {"Location": "/lib/" + urllib.parse.quote(name)}, False
         if src == "soundcloud":
             # HLS has no single URL to redirect to, so fetch into the library
             # first and hand the player /lib/ - which serves Range requests,

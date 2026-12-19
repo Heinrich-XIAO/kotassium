@@ -914,9 +914,17 @@ function App() {
       } catch (error) { toast(error.message || 'Could not find a source'); }
       return;
     }
-    const url = `/api/play?src=${encodeURIComponent(track.source)}&id=${encodeURIComponent(track.id || '')}${track.preview ? `&preview=${encodeURIComponent(track.preview)}` : ''}`;
+    // No preview URL is passed: a saved one is signed and expires, so the
+    // server resolves the stream from the id each time.
+    const url = `/api/play?src=${encodeURIComponent(track.source)}&id=${encodeURIComponent(track.id || '')}`;
     audio.src = url;
-    audio.play().catch(() => toast('Playback could not start'));
+    audio.play().catch(async (error) => {
+      if (epoch !== playbackEpoch.current || error?.name === 'AbortError') return;
+      // The audio element hides the server's answer; ask again to show why.
+      let why = '';
+      try { const r = await fetch(url); if (!r.ok) why = (await r.text()).trim(); } catch {}
+      if (epoch === playbackEpoch.current) toast(why || 'Playback could not start');
+    });
   }, [asInteractive, findCandidates, startResolvedTrack, toast]);
   playTrackRef.current = playTrack;
 
