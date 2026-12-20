@@ -34,7 +34,7 @@ class BgCacheTests(unittest.TestCase):
         serve_web.sc_search = lambda q: {"results": []}
         serve_web.jobs_active = lambda: False
         serve_web._interactive_at[0] = 0
-        serve_web._bg.update(paused_until=0, backoff=0, saved=0)
+        serve_web._bg.update(paused_until=0, backoff=0, saved=0, reason="")
         self.tracks = []
         serve_web.load_state = lambda: playlist_sync.from_links(
             [{"url": "https://open.spotify.com/playlist/x", "name": "Mix", "tracks": self.tracks}], {})
@@ -121,6 +121,39 @@ class BgCacheTests(unittest.TestCase):
         self.assertEqual(serve_web.bg_step(now=1200), serve_web.BG_IDLE)
         serve_web.bg_step(now=1000 + serve_web.BG_RETRY + 1)
         self.assertEqual(serve_web.bg_status()["failed"][0]["at"], 1000 + serve_web.BG_RETRY + 1)
+
+    def test_a_passing_download_error_is_retried_within_the_hour(self):
+        self.tracks.append({"t": "Song", "a": "Band"})
+        serve_web.yt_search = lambda q: {"results": [video("v", "Song", "Band", 0)]}
+        serve_web.yt_search = lambda q: {"results": [video("v", "Song", "Band", 0), video("essay", "Song reaction", "Band", 0)]}
+        self.dead["v"] = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        serve_web.bg_step(now=1000)
+        self.assertEqual(self.fetched, ["v"], "a passing error does not fall through to a worse match")
+        self.assertEqual(len(serve_web.bg_status()["failed"]), 1)
+        self.fetched.clear()
+        serve_web.bg_step(now=1000 + 600)
+        self.assertEqual(self.fetched, [], "not retried right away")
+        del self.dead["v"]
+        serve_web.bg_step(now=1000 + serve_web.BG_RETRY_SOON + 1)
+        self.assertEqual(self.fetched, ["v"])
+        self.assertEqual(serve_web.bg_status()["failed"], [])
+
+    def test_a_failed_song_cached_some_other_way_is_not_reported(self):
+        self.tracks.append({"t": "Nowhere", "a": "Nobody"})
+        serve_web.yt_search = lambda q: {"results": []}
+        serve_web.bg_step(now=1000)
+        self.assertEqual(len(serve_web.bg_status()["failed"]), 1)
+        open(os.path.join(self.tmp, "played.mp3"), "wb").close()
+        serve_web.write_trackids({"Nowhere|Nobody": "played"})
+        self.assertEqual(serve_web.bg_status()["failed"], [])
+
+    def test_a_pause_says_why(self):
+        self.tracks.append({"t": "Song", "a": "Band"})
+        def refuse(q):
+            raise serve_web.RateLimited("youtube search: HTTP 429")
+        serve_web.yt_search = refuse
+        serve_web.bg_step(now=1000)
+        self.assertEqual(serve_web.bg_status()["reason"], "youtube search: HTTP 429")
 
     def test_waits_while_the_page_is_busy(self):
         self.tracks.append({"t": "Song", "a": "Band"})

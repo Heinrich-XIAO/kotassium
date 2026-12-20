@@ -2572,12 +2572,16 @@ BG_FAILED = os.path.join(STATE, "cache_failed.json")
 BG_GAP = (20.0, 45.0)          # seconds between songs
 BG_QUIET = 20.0                # wait this long after the page searched or downloaded
 BG_IDLE = 120.0                # rescan period once everything is cached
-BG_RETRY = 24 * 3600           # a song that failed is tried again after this
+BG_RETRY = 24 * 3600           # a song nothing was found for is tried again after this
+BG_RETRY_SOON = 3600           # ...and one whose download hit a passing error
 BG_BACKOFF = (30 * 60, 6 * 3600)  # first and longest pause after a refusal
 _RATE_MARKS = re.compile(r"429|too many requests|sign in to confirm|rate.?limit", re.I)
+# A 403 on the media URL or a timeout passes within the hour (the same video
+# downloads fine later), unlike a song no lane can find.
+_PASSING_MARKS = re.compile(r"HTTP Error 403|HTTP Error 5\d\d|timed out|timeout|connection", re.I)
 _interactive_at = [0.0]
 _bg = {"state": "off" if not BG_CACHE else "starting", "current": "",
-       "missing": 0, "saved": 0, "paused_until": 0, "backoff": 0}
+       "missing": 0, "saved": 0, "paused_until": 0, "backoff": 0, "reason": ""}
 _bg_lock = threading.Lock()
 
 
@@ -2602,8 +2606,11 @@ def _write_failed(m):
 def bg_status():
     with _bg_lock:
         st = dict(_bg)
+    # Only songs still missing: one that was played (or cached) since it
+    # failed is not "could not be found" any more.
+    missing = {playlist_sync.track_key(t) for t in bg_missing()}
     st["failed"] = [{"key": k, "error": v.get("error", ""), "at": v.get("at", 0)}
-                    for k, v in sorted(_read_failed().items())]
+                    for k, v in sorted(_read_failed().items()) if k in missing]
     return st
 
 
@@ -2690,6 +2697,10 @@ def bg_cache_one(track):
             last = str(e)[:160]
             if _RATE_MARKS.search(last):
                 raise RateLimited(last) from None
+            if _PASSING_MARKS.search(last):
+                # The pick is fine and the next candidate is a worse match:
+                # retry this one later rather than cache the wrong recording.
+                raise RuntimeError(last) from None
             continue
         if not _direct_id(track):
             with _lock:
@@ -2714,7 +2725,10 @@ def bg_step(now=None):
     missing = bg_missing()
     def due(t):
         f = failed.get(playlist_sync.track_key(t))
-        return not f or now - f.get("at", 0) > BG_RETRY
+        if not f:
+            return True
+        wait = BG_RETRY_SOON if _PASSING_MARKS.search(f.get("error", "")) else BG_RETRY
+        return now - f.get("at", 0) > wait
     todo = [t for t in missing if due(t)]
     _bg_set(missing=len(missing))
     if not todo:
@@ -2727,7 +2741,8 @@ def bg_step(now=None):
         bg_cache_one(track)
     except RateLimited as e:
         backoff = min(_bg.get("backoff", 0) * 2 or BG_BACKOFF[0], BG_BACKOFF[1])
-        _bg_set(state="paused", current="", backoff=backoff, paused_until=now + backoff)
+        _bg_set(state="paused", current="", backoff=backoff, paused_until=now + backoff,
+                reason=str(e)[:160])
         print("[kotassium-web] cache: youtube refused (%s); pausing %d min"
               % (str(e)[:80], backoff // 60), flush=True)
         return min(backoff, 60)

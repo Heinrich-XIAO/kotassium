@@ -276,9 +276,12 @@ exactly one of these lines as the message's last line:
   at a time, 20-45 s apart, never while the page has searched or downloaded in
   the last 20 s, and a 429 or bot check (from `yt_search`, which raises
   `RateLimited` instead of returning no results, or from yt-dlp) pauses it
-  30 min, doubling to 6 h. A song nothing can be found for goes in
-  `webstate/cache_failed.json`, is retried a day later, and Settings → Storage
-  lists the count from `GET /api/cache`'s `bg`. Do not add a second download
+  30 min, doubling to 6 h, with the cause in `bg.reason`. A song nothing can
+  be found for goes in `webstate/cache_failed.json` and is retried a day
+  later; a passing download error (403 on the media URL, timeout) is retried
+  within the hour and never falls through to the next, worse candidate.
+  Settings → Storage counts the failures still missing, from
+  `GET /api/cache`'s `bg`. Do not add a second download
   lane to the page: it doubles the traffic this paces.
 - **Tests never touch `~/Music/Kotassium`.** Module-level paths in
   `serve_web.py` (`TRACKIDS`, `LINKS`, `BG_FAILED`, ...) are fixed from
