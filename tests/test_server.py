@@ -432,6 +432,22 @@ class TrackIdTests(unittest.TestCase):
             json.dump({"Kept|A": "abc123", "Deleted|A": "gone999"}, f)
         self.assertEqual(self.ids(), {"Kept|A": "abc123"})
 
+    def test_check_keeps_pairings_on_disk_and_names_the_rest_gone(self):
+        # The page hands over its localStorage-only pairings on load. One whose
+        # file is here is kept (no second download); one whose file was
+        # deleted - a wrong match removed by hand - comes back as `gone`, so
+        # the page searches again instead of re-fetching the same upload.
+        with open(serve_web.TRACKIDS, "w") as f:
+            f.write("{}")
+        code, body = self.req("POST", "/api/trackids", json.dumps(
+            {"ids": {"Kept|A": "abc123", "Boss Theme|LouisF": "sc-1940629487"},
+             "check": True}).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["gone"], ["Boss Theme|LouisF"])
+        self.assertEqual(self.ids(), {"Kept|A": "abc123"})
+        with open(serve_web.TRACKIDS) as f:
+            self.assertNotIn("Boss Theme|LouisF", json.load(f))
+
     def test_ignores_ids_that_are_not_track_ids(self):
         with open(serve_web.TRACKIDS, "w") as f:
             f.write("{}")

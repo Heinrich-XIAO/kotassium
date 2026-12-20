@@ -1106,7 +1106,31 @@ def _score_video(v, pos, ntitle, nartist, want_t, dur):
     s -= 0.03 * pos         # YouTube's own order breaks the ties
     return s
 
-def rank_videos(videos, title, artist="", dur=0, min_score=None):
+def _names_this_recording(v, ntitle, artist, dur):
+    """Whether a fallback-lane candidate carries evidence that it is this
+    recording, not just a song whose title shares its words.
+
+    SoundCloud is searched only when YouTube found nothing, and its search
+    answers a generic title with anything containing it: "Boss Theme" by
+    LouisF (Balatro) came back as "Mili - Hero (Limbus Company Canto VII Boss
+    Theme)" and "Ronova Boss Theme" by Muriozz, both within the length
+    tolerance. Score cannot tell those from the real thing, so ask for the
+    identity directly: one of the credited artists in the uploader or the
+    title, or else exactly the track's title (bracket notes aside) at a length
+    within the page's own 20% check - "Partyt Är Igång!" on a channel spelled
+    "BᛝSSFIGHT" still passes on that."""
+    raw = v.get("title") or ""
+    hay = " %s %s " % (_ng_norm(raw), _ng_norm(v.get("artist") or ""))
+    for name in re.split(r",|&|\bfeat\.?|\bft\.?|\bx\b", artist or "", flags=re.I):
+        n = _ng_norm(name)
+        if n and " %s " % n in hay:
+            return True
+    if not ntitle or _ng_norm(_YT_BRACKETS.sub(" ", raw)) != ntitle:
+        return False
+    d = v.get("dur") or 0
+    return not (dur and d) or abs(d - dur) <= max(8, dur * 0.2)
+
+def rank_videos(videos, title, artist="", dur=0, fallback=False):
     """Order candidates for a track whose title/artist/length we know.
 
     The page used to sort these by |duration - expected| and play the closest,
@@ -1124,13 +1148,17 @@ def rank_videos(videos, title, artist="", dur=0, min_score=None):
     alone never picks a candidate the title rejects, so its penalty saturates
     just below the channel bonus: a stranger's exact-length reupload still
     loses to the artist's own upload of a longer master.
+
+    `fallback` is for the SoundCloud lane: it keeps only candidates that
+    `_names_this_recording` and that score at least 0.5, and an empty answer
+    is better than another song.
     """
     ntitle, nartist = _ng_norm(title), _ng_norm(artist)
     want_t = [w for w in ntitle.split() if len(w) > 1]
     scored = []
     for pos, v in enumerate(videos):
         s = _score_video(v, pos, ntitle, nartist, want_t, dur)
-        if min_score is not None and s < min_score:
+        if fallback and (s < 0.5 or not _names_this_recording(v, ntitle, artist, dur)):
             continue
         scored.append((s, pos, v))
     scored.sort(key=lambda t: (-t[0], t[1]))
@@ -2018,6 +2046,15 @@ def handle_post(path, params, raw, hdr):
         ids = j.get("ids") if isinstance(j, dict) else None
         if not isinstance(ids, dict):
             return 400, "application/json", b'{"error":"bad_request"}', None, False
+        # `check` is the page handing over the pairings only its own
+        # localStorage holds, on load: keep those whose file is here (so an
+        # old browser-only pairing still saves a download) and name the rest
+        # `gone`, which the page then forgets. Without that a pairing outlived
+        # its file - deleting a wrong match's audio just downloaded the same
+        # wrong upload again from the page's copy.
+        check = bool(j.get("check"))
+        have = library_ids() if check else None
+        gone = []
         with _lock:
             m = read_trackids()
             for key, tid in list(ids.items())[:500]:
@@ -2027,10 +2064,12 @@ def handle_post(path, params, raw, hdr):
                     continue
                 if not tid:
                     m.pop(key, None)
+                elif check and tid not in have:
+                    gone.append(key)
                 elif re.fullmatch(r"[A-Za-z0-9_-]{3,64}", tid):
                     m[key] = tid
             write_trackids(m)
-        return 200, "application/json", b'{"ok":true}', None, False
+        return 200, "application/json", json.dumps({"ok": True, "gone": gone}).encode(), None, False
     if path == "/api/skips":
         try:
             j = json.loads(raw.decode("utf-8", "replace") or "{}")
@@ -2183,7 +2222,7 @@ def handle(path, params, hdr):
             if yt:
                 ranked.extend(rank_videos(yt, one("t"), one("a"), want_dur))
             if sc:
-                ranked.extend(rank_videos(sc, one("t"), one("a"), want_dur, min_score=0.5))
+                ranked.extend(rank_videos(sc, one("t"), one("a"), want_dur, fallback=True))
             ranked.extend(rest)
             out = ranked
         return 200, "application/json", json.dumps({"results": out, "errors": errs}).encode(), None, False
@@ -2660,7 +2699,7 @@ def bg_candidates(track):
     ng = ng_search(q, t, a).get("results") or []
     if ng:
         return [ng[0]["id"]]
-    sc = rank_videos(sc_search(q).get("results") or [], t, a, dur, min_score=0.5)
+    sc = rank_videos(sc_search(q).get("results") or [], t, a, dur, fallback=True)
     return [v["id"] for v in sc[:2]]
 
 

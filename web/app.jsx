@@ -515,12 +515,25 @@ function App() {
     try { postJSON('/api/trackids', { ids: { [key]: id || '' } }).catch(() => {}); } catch {}
   }, []);
   useEffect(() => {
+    // The server's list is the truth: it names only pairings whose file is
+    // still in the library. Local entries it lacks go back to it with
+    // `check`, which keeps the ones still on disk and answers `gone` for the
+    // rest, so a deleted wrong match is searched again instead of re-fetched.
+    const save = () => { try { localStorage.setItem('kot_ytcache', JSON.stringify(cacheRef.current)); } catch {} };
     API('/api/trackids').then((known) => {
-      let gained = false;
-      Object.entries(known || {}).forEach(([key, id]) => {
-        if (id && key && !cacheRef.current[key]) { cacheRef.current[key] = id; gained = true; }
-      });
-      if (gained) { try { localStorage.setItem('kot_ytcache', JSON.stringify(cacheRef.current)); } catch {} }
+      known = known || {};
+      const localOnly = {};
+      Object.entries(cacheRef.current).forEach(([key, id]) => { if (id && key && !known[key]) localOnly[key] = id; });
+      Object.entries(known).forEach(([key, id]) => { if (id && key) cacheRef.current[key] = id; });
+      save();
+      const keys = Object.keys(localOnly);
+      for (let i = 0; i < keys.length; i += 500) {
+        const ids = Object.fromEntries(keys.slice(i, i + 500).map((k) => [k, localOnly[k]]));
+        postJSON('/api/trackids', { ids, check: true }).then((r) => {
+          (r?.gone || []).forEach((key) => { if (cacheRef.current[key] === ids[key]) delete cacheRef.current[key]; });
+          save();
+        }).catch(() => {});
+      }
     }).catch(() => {});
   }, []);
   const coverCacheRef = useRef({});

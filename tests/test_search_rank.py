@@ -306,6 +306,14 @@ class PickApiTests(unittest.TestCase):
             {"source": "soundcloud", "id": "sc-1940629487",
              "title": "Mili - Hero (Limbus Company Canto VII Boss Theme)",
              "artist": "pastel burnt", "dur": 209, "full": True},
+            # Scores well (whole title, no brackets, near length) but nothing
+            # says it is LouisF's: a different game's boss theme.
+            {"source": "soundcloud", "id": "sc-2428931472",
+             "title": "Ronova Boss Theme", "artist": "Muriozz",
+             "dur": 208, "full": True},
+            {"source": "soundcloud", "id": "sc-2402671074",
+             "title": "Mark Rober Boss Theme", "artist": "perellux",
+             "dur": 241, "full": True},
         ]
         saved = self.stub(lambda q: {"results": []})
         serve_web.sc_search = lambda q: {"results": sc_results}
@@ -335,6 +343,18 @@ class PickApiTests(unittest.TestCase):
             self.restore(saved)
         self.assertEqual(code, 200)
         self.assertEqual(j["results"][0]["id"], "sc-59851160")
+
+    def test_soundcloud_pick_keeps_the_artists_upload_of_a_generic_title(self):
+        sc_results = [
+            {"source": "soundcloud", "id": "sc-2428931472",
+             "title": "Ronova Boss Theme", "artist": "Muriozz",
+             "dur": 208, "full": True},
+            {"source": "soundcloud", "id": "sc-1",
+             "title": "Balatro OST - Boss Theme", "artist": "LouisF",
+             "dur": 241, "full": True},
+        ]
+        ranked = serve_web.rank_videos(sc_results, "Boss Theme", "LouisF", 241, fallback=True)
+        self.assertEqual([v["id"] for v in ranked], ["sc-1"])
 
 
 class PageWiringTests(unittest.TestCase):
