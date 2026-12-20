@@ -124,9 +124,8 @@ class BgCacheTests(unittest.TestCase):
 
     def test_a_passing_download_error_is_retried_within_the_hour(self):
         self.tracks.append({"t": "Song", "a": "Band"})
-        serve_web.yt_search = lambda q: {"results": [video("v", "Song", "Band", 0)]}
         serve_web.yt_search = lambda q: {"results": [video("v", "Song", "Band", 0), video("essay", "Song reaction", "Band", 0)]}
-        self.dead["v"] = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        self.dead["v"] = "ERROR: unable to download video data: HTTP Error 503: Service Unavailable"
         serve_web.bg_step(now=1000)
         self.assertEqual(self.fetched, ["v"], "a passing error does not fall through to a worse match")
         self.assertEqual(len(serve_web.bg_status()["failed"]), 1)
@@ -137,6 +136,16 @@ class BgCacheTests(unittest.TestCase):
         serve_web.bg_step(now=1000 + serve_web.BG_RETRY_SOON + 1)
         self.assertEqual(self.fetched, ["v"])
         self.assertEqual(serve_web.bg_status()["failed"], [])
+
+    def test_a_youtube_403_is_a_refusal_not_a_broken_song(self):
+        self.tracks += [{"t": "Song", "a": "Band"}, {"t": "Other", "a": "Band"}]
+        serve_web.yt_search = lambda q: {"results": [video("v", "Song", "Band", 0), video("w", "Other", "Band", 0)]}
+        self.dead["v"] = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        serve_web.bg_step(now=1000)
+        self.assertEqual(serve_web._bg["state"], "paused")
+        self.assertEqual(serve_web.bg_status()["failed"], [], "the song is not blamed")
+        serve_web.bg_step(now=1100)
+        self.assertEqual(self.fetched, ["v"], "nothing else is tried while paused")
 
     def test_a_failed_song_cached_some_other_way_is_not_reported(self):
         self.tracks.append({"t": "Nowhere", "a": "Nobody"})

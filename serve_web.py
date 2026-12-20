@@ -2576,8 +2576,10 @@ BG_RETRY = 24 * 3600           # a song nothing was found for is tried again aft
 BG_RETRY_SOON = 3600           # ...and one whose download hit a passing error
 BG_BACKOFF = (30 * 60, 6 * 3600)  # first and longest pause after a refusal
 _RATE_MARKS = re.compile(r"429|too many requests|sign in to confirm|rate.?limit", re.I)
-# A 403 on the media URL or a timeout passes within the hour (the same video
-# downloads fine later), unlike a song no lane can find.
+# A 5xx or a timeout passes within the hour, unlike a song no lane can find.
+# YouTube's 403 on the media URL is not in this list: it is YouTube refusing
+# this address (every video 403s at once, a song that downloaded yesterday
+# included), so bg_cache_one pauses on it like on a 429.
 _PASSING_MARKS = re.compile(r"HTTP Error 403|HTTP Error 5\d\d|timed out|timeout|connection", re.I)
 _interactive_at = [0.0]
 _bg = {"state": "off" if not BG_CACHE else "starting", "current": "",
@@ -2695,7 +2697,8 @@ def bg_cache_one(track):
             _bg_fetch(track, vid)
         except Exception as e:
             last = str(e)[:160]
-            if _RATE_MARKS.search(last):
+            youtube = track.get("source") != "deezer" and not vid.startswith(("ng-", "sc-"))
+            if _RATE_MARKS.search(last) or (youtube and "HTTP Error 403" in last):
                 raise RateLimited(last) from None
             if _PASSING_MARKS.search(last):
                 # The pick is fine and the next candidate is a worse match:
