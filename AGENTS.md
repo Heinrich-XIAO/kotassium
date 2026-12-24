@@ -220,6 +220,12 @@ exactly one of these lines as the message's last line:
   the YouTube-id cache/volume/shuffle reset every launch.
 - MPRIS controls arrive on the GTK main loop. Never call `evaluate_js` there
   (deadlock); `desktop.py` queues them to a worker thread.
+- Songs are levelled at playback, files are never rewritten: `/api/loudness`
+  measures a track once with ffmpeg (`webstate/loudness.json`), and `levelGain`
+  in `web/app.jsx` scales `audio.volume` toward `TARGET_LUFS`, and passages
+  within a song partway (`RIDE`, `RIDE_MAX`) toward that song's own level. The
+  slider's value is the `volume` state; never read it back from `audio.volume`.
+  No ffmpeg (Android on its own) means no levelling.
 - Downloads are jobs: `/api/ytdl` returns `{"job": id}`, `/api/job?id=` is
   polled by the page. `ytdl(vid, progress=...)` streams yt-dlp output and is
   shared by the job runner. Don't turn it back into a blocking request.

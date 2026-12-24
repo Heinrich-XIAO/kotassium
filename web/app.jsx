@@ -36,6 +36,35 @@ const filterPlaylist = (indexed, rawQuery) => {
 };
 const fmt = (ms) => { const n = Math.round((Number(ms) || 0) / 1000); return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`; };
 const secs = (s) => `${Math.floor((Number(s) || 0) / 60)}:${String(Math.round(s || 0) % 60).padStart(2, '0')}`;
+// Songs are levelled at playback; files are never rewritten. The server measures
+// each one once (/api/loudness): `lufs` for the whole song, `env` for the moment
+// at every ENV_STEP seconds. A song moves all the way to TARGET_LUFS. Its loud
+// and quiet passages move only RIDE of the way to the song's own level, RIDE_MAX
+// dB at most, so a build-up still builds.
+const TARGET_LUFS = -14, BOOST_MAX = 12, RIDE = 0.35, RIDE_MAX = 3, ENV_STEP = 2;
+const levelGain = (loud, at) => {
+  if (typeof loud?.lufs !== 'number') return 1;
+  const env = loud.env || [], i = at / ENV_STEP || 0, k = Math.floor(i);
+  const ride = (x) => Math.max(-RIDE_MAX, Math.min(RIDE_MAX, (loud.lufs - x) * RIDE));
+  let db = Math.min(BOOST_MAX, TARGET_LUFS - loud.lufs);
+  if (i >= 0 && i < env.length) {
+    const from = ride(env[k]), to = ride(env[Math.min(env.length - 1, k + 1)]);
+    db += from + (to - from) * (i - k);
+  }
+  return Math.pow(10, db / 20);
+};
+const loudnessCache = new Map();
+const loadLoudness = (file) => {
+  const id = String(file || '').replace(/\.[^.]+$/, '');
+  if (!loudnessCache.has(id)) {
+    loudnessCache.set(id, API(`/api/loudness?id=${encodeURIComponent(id)}`).catch(() => null).then((loud) => {
+      if (typeof loud?.lufs === 'number') return loud;
+      loudnessCache.delete(id);
+      return null;
+    }));
+  }
+  return loudnessCache.get(id);
+};
 const hue = (name) => { let h = 0; for (const c of String(name || '?')) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % 360; };
 const shuffledExcept = (length, excluded) => {
   const order = Array.from({ length }, (_, index) => index).filter((index) => index !== excluded);
@@ -851,6 +880,17 @@ function App() {
     return promise;
   }, [downloadId]);
 
+  // The slider's value is `volume`; audio.volume is that times the song's gain,
+  // so never read the slider back from the element.
+  const loudRef = useRef(null);
+  const loudToken = useRef(null); // the newest load owns loudRef
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
+  const applyVolume = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio) audio.volume = Math.max(0, Math.min(1, volumeRef.current * levelGain(loudRef.current, audio.currentTime)));
+  }, []);
+
   const playTrackRef = useRef(null);
   const findCandidates = useCallback(async (track) => {
     // The server chooses, downloads and compares the audio with Spotify's
@@ -906,6 +946,15 @@ function App() {
       const pending = { trackKey: trackKey(track), candidates, index: candidateIndex, expected, cacheKey, cached, id: candidate.id, epoch };
       audio.dataset.pending = JSON.stringify(pending);
       setActualDuration(0);
+      // A slow measurement holds the song back for 4s at most; the gain then
+      // follows when it arrives.
+      const token = loudToken.current = {};
+      loudRef.current = null;
+      const measured = loadLoudness(result.file).then((loud) => {
+        if (token === loudToken.current) { loudRef.current = loud; applyVolume(); }
+      });
+      await Promise.race([measured, new Promise((resolve) => setTimeout(resolve, 4000))]);
+      if (epoch !== playbackEpoch.current) return;
       audio.src = `/lib/${encodeURIComponent(result.file)}`;
       await audio.play();
     } catch (error) {
@@ -919,7 +968,7 @@ function App() {
       }
       toast(error.message || `Could not fetch ${track.t || 'track'}`);
     }
-  }, [downloadId, rememberId, toast]);
+  }, [downloadId, rememberId, toast, applyVolume]);
 
   const playTrack = useCallback(async (track) => {
     if (!track) return;
@@ -930,6 +979,7 @@ function App() {
     const audio = audioRef.current;
     if (!audio) return;
     audio.pause(); audio.removeAttribute('src'); audio.load();
+    loudToken.current = null; loudRef.current = null; applyVolume();
     if (track.source === 'youtube' || track.source === 'newgrounds' || track.source === 'soundcloud' || !track.source || track.source === 'local') {
       const key = trackKey(track);
       const cached = cacheRef.current[key];
@@ -969,7 +1019,7 @@ function App() {
       try { const r = await fetch(url); if (!r.ok) why = (await r.text()).trim(); } catch {}
       if (epoch === playbackEpoch.current) toast(why || 'Playback could not start');
     });
-  }, [findCandidates, startResolvedTrack, toast]);
+  }, [findCandidates, startResolvedTrack, toast, applyVolume]);
   playTrackRef.current = playTrack;
 
   const startQueue = useCallback((tracks, name = '', index = 0) => {
@@ -1223,7 +1273,8 @@ function App() {
         // one names a file ytdl can answer locally.
         const candidates = knownId ? [track] : cachedId ? [{ source: 'youtube', id: cachedId, dur: 0 }] : await findCandidates(track);
         if (!candidates[0]?.id) { prefetchRef.current.delete(key); return; }
-        await runDownload(candidates[0].id, track.t);
+        const { file } = await runDownload(candidates[0].id, track.t);
+        loadLoudness(file);
         rememberId(key, candidates[0].id);
         return undefined;
       } catch {
@@ -1292,8 +1343,14 @@ function App() {
   }, [loadLinks]);
 
   useEffect(() => {
-    if (audioRef.current) { audioRef.current.volume = volume; audioRef.current.muted = muted; }
-  }, [volume, muted]);
+    applyVolume();
+    if (audioRef.current) audioRef.current.muted = muted;
+  }, [volume, muted, applyVolume]);
+  useEffect(() => {
+    const audio = audioRef.current;
+    audio?.addEventListener('timeupdate', applyVolume);
+    return () => audio?.removeEventListener('timeupdate', applyVolume);
+  }, [applyVolume]);
 
   useEffect(() => {
     links.forEach((link) => {

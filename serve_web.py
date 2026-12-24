@@ -343,6 +343,41 @@ def job_start_ytdl(vid):
     threading.Thread(target=work, daemon=True).start()
     return jid
 
+LOUDNESS = os.path.join(STATE, "loudness.json")
+_loud_slots = threading.Semaphore(2)   # apart from _fp_slots: playback waits for this
+
+def read_loudness():
+    try:
+        with open(LOUDNESS) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def track_loudness(tid):
+    """{"lufs", "env"} of a library track (audiomatch.loudness), measured once
+    and remembered; lufs None = unknown."""
+    f = track_path(tid)
+    if not f or not FFMPEG:
+        return {"lufs": None, "env": []}
+    name, size = os.path.basename(f), os.path.getsize(f)
+
+    def known():
+        e = read_loudness().get(name)
+        return e if e and e.get("size") == size and "env" in e else None
+
+    with _loud_slots:
+        e = known()
+        if not e:
+            lufs, env = audiomatch.loudness(FFMPEG, f, run_proc)
+            e = {"size": size, "lufs": lufs, "env": env}
+            with _lock:
+                data = read_loudness()
+                data[name] = e
+                with open(LOUDNESS + ".tmp", "w") as out:
+                    json.dump(data, out)
+                os.replace(LOUDNESS + ".tmp", LOUDNESS)
+    return {"lufs": e["lufs"], "env": e["env"]}
+
 _now_lock = threading.Lock()
 _now = {"t": "", "a": "", "album": "", "cover": "", "ms": 0, "pos": 0,
         "state": "stopped", "notify_track_changes": True, "ts": 0}
@@ -2938,6 +2973,13 @@ def handle(path, params, hdr):
             return 200, "application/json", json.dumps({"job": job_start_ytdl(one("id"))}).encode(), None, False
         except Exception as e:
             return 200, "application/json", json.dumps({"error": str(e)[:200]}).encode(), None, False
+    if path == "/api/loudness":
+        try:
+            loud = track_loudness(re.sub(r"[^A-Za-z0-9_-]", "", one("id") or ""))
+        except Exception as e:
+            print("[kotassium-web] loudness check failed: %s" % str(e)[:200], flush=True)
+            loud = {"lufs": None, "env": []}
+        return 200, "application/json", json.dumps(loud).encode(), None, False
     if path == "/api/job":
         j = job_get(one("id"))
         if not j:

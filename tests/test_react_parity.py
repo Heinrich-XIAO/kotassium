@@ -35,7 +35,8 @@ class ReactParityTests(unittest.TestCase):
     def test_mute_and_volume_match_legacy_threshold_and_storage(self):
         self.assertIn("function muteVol(){AU.muted=!AU.muted", self.original)
         self.assertIn("const toggleVolume = useCallback", self.app)
-        self.assertIn("audioRef.current.volume = volume; audioRef.current.muted = muted", self.app)
+        self.assertIn("audio.volume = Math.max(0, Math.min(1, volumeRef.current * levelGain(", self.app)
+        self.assertIn("audioRef.current.muted = muted", self.app)
         self.assertIn("volume <= 0.01", self.app)
         self.assertIn("volume < 0.5", self.app)
         self.assertIn("localStorage.setItem('kot_vol', String(value))", self.app)

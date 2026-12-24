@@ -127,3 +127,28 @@ def same_mix(clip, full, lead):
                 best = max(best, dot / math.sqrt(ea * (energy[o + n] - energy[o])))
         got.append(best)
     return sorted(got)[len(got) // 2] if len(got) >= 3 else None
+
+
+ENV_STEP = 2   # seconds between loudness readings; the page has the same number
+
+
+def loudness(ffmpeg, path, run):
+    """(lufs, env): perceived loudness of the whole song (EBU R128 integrated,
+    in LUFS; louder is closer to 0) and of the 3s around every ENV_STEP seconds.
+    (None, []) if ffmpeg cannot tell. The first 10 minutes are enough."""
+    with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as out:
+        code = run([ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-i", path, "-vn",
+                    "-t", "600", "-af", "ebur128=framelog=quiet:metadata=1,"
+                    "ametadata=print:key=lavfi.r128.S:file=-", "-f", "null", "-"],
+                   120, stdout=out, stderr=err)
+        err.seek(0)
+        found = re.findall(rb"^\s+I:\s+(-?[\d.]+) LUFS", err.read(), re.M)
+        out.seek(0)
+        short = [float(x) for x in re.findall(rb"lavfi\.r128\.S=(-?[\d.]+)", out.read())]
+    # ebur128 reports -70 for silence
+    if code or not found or float(found[-1]) <= -60:
+        return None, []
+    # 10 readings a second, each covering the 3s before it: read 1.5s ahead
+    last = len(short) - 1
+    return float(found[-1]), [round(short[min(last, max(29, k + 15))], 1)
+                              for k in range(0, len(short), 10 * ENV_STEP)] if last >= 29 else []
