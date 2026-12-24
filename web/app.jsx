@@ -536,6 +536,13 @@ function App() {
       }
     }).catch(() => {});
   }, []);
+  // The background recheck replaces wrong uploads while the app is open.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      API('/api/trackids').then((known) => { Object.assign(cacheRef.current, known || {}); }).catch(() => {});
+    }, 300000);
+    return () => clearInterval(timer);
+  }, []);
   const coverCacheRef = useRef({});
   const jobsRef = useRef(new Map());
   const prefetchRef = useRef(new Set());
@@ -846,6 +853,28 @@ function App() {
 
   const playTrackRef = useRef(null);
   const findCandidates = useCallback(async (track) => {
+    // The server chooses, downloads and compares the audio with Spotify's
+    // preview (pick_song in serve_web.py). What it answers is already on disk.
+    if (!track.source) {
+      let none = '';
+      const token = ++downloadOwner.current;
+      const mine = () => token === downloadOwner.current;
+      setBusy(true);
+      try {
+        const start = await postJSON('/api/pick', { t: track.t || '', a: track.a || '', album: track.album || '', ms: Math.round(Number(track.ms) || 0) });
+        while (start.job) {
+          const status = await API(`/api/job?id=${encodeURIComponent(start.job)}`);
+          if (status.vid) return [{ source: 'youtube', id: status.vid, dur: 0 }];
+          if (/no upload matches/.test(status.error || '')) none = `No upload matches ${track.t || 'this song'}`;
+          if (status.error || status.status === 'error') break;
+          if (mine()) setDownload({ label: track.t || '', pct: status.pct || 0, status: status.status });
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+      } catch {} finally {
+        if (mine()) { setBusy(false); setDownload(null); }
+      }
+      if (none) throw new Error(none);
+    }
     const q = `${track.a ? `${track.a} ` : ''}${track.t || ''}`;
     // pick=1 hands the title/artist/length hints to the server, which ranks the
     // YouTube results on them (rank_videos in serve_web.py). Sorting here by

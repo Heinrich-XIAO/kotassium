@@ -77,12 +77,18 @@ jobs:
           path: desktop-venv
           key: desktop-venv-macos-${{ runner.arch }}-py312-${{ hashFiles('setup.sh', 'requirements-macos-build.txt') }}
 
+      # YouTube breaks an old yt-dlp within months, so the cached copy is
+      # replaced every week instead of being shipped for as long as it lasts.
+      - name: Week
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
       - name: Restore yt-dlp binary
         id: yt-dlp-cache
         uses: actions/cache/restore@v4
         with:
           path: vendor/yt-dlp
-          key: yt-dlp-macos-onedir-${{ runner.arch }}-latest
+          key: yt-dlp-macos-onedir-${{ runner.arch }}-${{ steps.week.outputs.week }}
 
       # Computed here rather than taken from the `version` job so the macOS
       # build starts straight away; a rolling release passes no version and
@@ -120,7 +126,7 @@ jobs:
         if: ${{ steps.yt-dlp-cache.outputs.cache-hit != 'true' }}
         with:
           path: vendor/yt-dlp
-          key: yt-dlp-macos-onedir-${{ runner.arch }}-latest
+          key: yt-dlp-macos-onedir-${{ runner.arch }}-${{ steps.week.outputs.week }}
 
       - name: Cache desktop-venv
         uses: actions/cache/save@v4

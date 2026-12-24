@@ -231,7 +231,31 @@ exactly one of these lines as the message's last line:
   video - a second file for the same song. `GET` returns only ids whose file
   is still in `LIB`; the page reports a pairing when an id starts playing and
   forgets one when its candidate turns out to be the wrong track.
-- **Picking the upload is `rank_videos`, not the nearest length.** The page
+- **A song's upload is chosen by `pick_song`, and the audio has the last word.**
+  Candidates come from YouTube Music's catalogue (`ytm_search`: the label's
+  recordings with album, length and an explicit flag) and plain search;
+  `matching.py` ranks them, then each download is compared with Spotify's 30s
+  preview (`audiomatch.py`, ffmpeg + stdlib, no numpy). "012. Home" and "013.
+  Home (Music Box)" are both 128s on the artist's channel: only the audio tells
+  them apart. The page (`POST /api/pick`, a job) and the background cache share
+  it. "Cannot tell" (no preview, no ffmpeg on Android) must still play, but when
+  every upload was compared and none matches, nothing plays (`NO_MATCH`, shown
+  as "No upload matches ..."): silence beats another song under this title. The
+  fingerprint cannot separate two mixes or edits of one recording, so
+  `audiomatch.same_mix` also correlates the waveforms (`matching.SAME_MIX`), and
+  anything short of a full pass sends `deeper_candidates` looking by performer,
+  by album and on SoundCloud, then `elsewhere_candidates` on Dailymotion,
+  Bandcamp and the Internet Archive (ids `dailymotion-`, `bandcamp-`,
+  `archiveorg-`). Those sites' titles are loose, so their files count only when
+  the audio matches. DRM-protected streams are not a source. Rejected downloads
+  are deleted, and a click settles for the best match after 90s and leaves the
+  rest to the background recheck. Only a
+  confirmed pick is `sure` in `webstate/matched.json`; `bg_recheck_one` revisits
+  the others, and every pairing saved by an older version, once the cache is
+  full. Spotify ids and explicit flags live in `webstate/trackmeta.json`, never
+  in the playlist rows, which are merged between devices. Try changes with
+  `tools/pick_check.py`, two workers at most: YouTube Music answers 403 to more.
+- **Picking the upload is `rank_videos`, not the nearest length.** (Now the fallback when `pick_song` finds nothing.) The page
   asked for a YouTube search and played whichever result ran closest to the
   track's expected duration; searching ASGORE played a concert recording or a
   "VS CHAOS KING" animation over the official soundtrack, because length is

@@ -271,6 +271,24 @@ def pathfinder_query(provider, operation, vhash, variables, tries=4):
 SEARCH_OP = ("findTopResults", "903df2a65d8121e27d73a2be03c01e88ebe6021bb6d4eb82a389e35d87e51d27")
 ALBUM_TRACKS_OP = ("queryAlbumTracks", "11c9cad9cb24c4f9e25ef9456f68621cfd6006a90f679e729c1d2f2fd70dfe16")
 
+def _pf_explicit(track):
+    label = (track.get("contentRating") or {}).get("label")
+    return None if not label else label == "EXPLICIT"
+
+def find_track(title, artist, album, dur):
+    """Spotify search hit for a song whose playlist gives no id, or None unless
+    title, artist and length all agree: a wrong reference would reject the
+    right upload."""
+    first = norm(artist.split(",")[0])
+    hits = [c for c in spotify_search(TokenProvider(_token_override), f"{title} {artist}")
+            if norm(c["title"]) == norm(title) and first in norm(c["artist"])
+            and dur and abs(c["dur"] - dur) <= 2]
+    hits.sort(key=lambda c: norm(c["album"]) != norm(album or ""))
+    if not hits:
+        return None
+    same = {c.get("explicit") for c in hits if norm(c["album"]) == norm(hits[0]["album"])}
+    return dict(hits[0], explicit=hits[0].get("explicit") if len(same) == 1 else None)
+
 def _pf_duration(track):
     d = track.get("trackDuration") or track.get("duration") or {}
     return int(d.get("totalMilliseconds") or d.get("milliseconds") or 0)
@@ -297,7 +315,8 @@ def spotify_search(provider, query, limit=8):
             out.append({"title": t["name"], "uri": t.get("uri"),
                         "artist": ", ".join(a["profile"]["name"] for a in (t.get("artists") or {}).get("items", []) if a.get("profile")),
                         "album": alb.get("name") or "", "uri_album": alb.get("uri"),
-                        "cover": cover, "dur": _pf_duration(t) / 1000.0})
+                        "cover": cover, "dur": _pf_duration(t) / 1000.0,
+                        "explicit": _pf_explicit(t)})
         if len(out) >= limit:
             break
     # findTopResults omits durations -> resolve per album (one call per album, cached)
@@ -490,7 +509,8 @@ def _pf_track_obj(t, album_fallback=""):
     return {"title": t.get("name") or "", "uri": t.get("uri") or "",
             "artist": ", ".join(a for a in artists if a),
             "album": alb.get("name") or album_fallback,
-            "dur": _pf_duration(t) / 1000.0, "cover": cover}
+            "dur": _pf_duration(t) / 1000.0, "cover": cover,
+            "explicit": _pf_explicit(t)}
 
 def resolve_pathfinder(kind, sid, provider):
     if kind == "track":
@@ -669,10 +689,11 @@ def track_obj(t):
     album = t.get("album") or {}
     images = album.get("images") or []
     return {
-        "title": t["name"],
+        "title": t["name"], "uri": t.get("uri") or "",
         "artist": ", ".join(a["name"] for a in t["artists"]),
         "album": album.get("name") or "",
         "dur": (t.get("duration_ms") or 0) / 1000.0,
+        "explicit": t.get("explicit"),
         "cover": images[0]["url"] if images else None,
     }
 

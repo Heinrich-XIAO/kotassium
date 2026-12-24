@@ -286,7 +286,7 @@ class WrapperTests(unittest.TestCase):
         normalizer = read("tools/normalize-icons.py")
         self.assertIn('android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png', normalizer)
         gradle = read("android/app/build.gradle")
-        for name in ("serve_web.py", "spotify_get.py", "updater.py"):
+        for name in ("serve_web.py", "spotify_get.py", "matching.py", "audiomatch.py", "updater.py"):
             self.assertIn(name, gradle, "android build must stage %s" % name)
         self.assertIn("new File(repoRoot, \"web\")", gradle)
         boot = read("android/app/src/main/python/kotassium_boot.py")
@@ -484,7 +484,7 @@ class WrapperTests(unittest.TestCase):
 
     def test_android_holds_no_copy_of_the_server_or_page(self):
         for dirpath, _, files in os.walk(os.path.join(ROOT, "android")):
-            for name in ("serve_web.py", "index.html", "spotify_get.py", "updater.py"):
+            for name in ("serve_web.py", "index.html", "spotify_get.py", "matching.py", "audiomatch.py", "updater.py"):
                 self.assertNotIn(name, files, "%s must not be duplicated under android/" % name)
 
 

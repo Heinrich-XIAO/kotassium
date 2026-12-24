@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -26,12 +27,21 @@ class BgCacheTests(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "webstate"))
         self.saved = {k: getattr(serve_web, k) for k in
                       ("LIB", "TRACKIDS", "BG_FAILED", "load_state", "yt_search",
-                       "ng_search", "sc_search", "_bg_fetch", "jobs_active")}
+                       "ng_search", "sc_search", "_bg_fetch", "jobs_active",
+                       "MATCHED", "TRACKMETA", "ytm_search", "song_info", "verify_upload",
+                       "elsewhere_candidates")}
         serve_web.LIB = self.tmp
         serve_web.TRACKIDS = os.path.join(self.tmp, "webstate", "trackids.json")
         serve_web.BG_FAILED = os.path.join(self.tmp, "webstate", "cache_failed.json")
+        serve_web.MATCHED = os.path.join(self.tmp, "webstate", "matched.json")
+        serve_web.TRACKMETA = os.path.join(self.tmp, "webstate", "trackmeta.json")
+        serve_web._searches.clear()
+        serve_web.ytm_search = lambda q: {"results": []}
+        serve_web.song_info = lambda track: dict(track)
+        serve_web.verify_upload = lambda vid, info: {"match": None}
         serve_web.ng_search = lambda q, t="", a="": {"results": []}
         serve_web.sc_search = lambda q: {"results": []}
+        serve_web.elsewhere_candidates = lambda info: []
         serve_web.jobs_active = lambda: False
         serve_web._interactive_at[0] = 0
         serve_web._bg.update(paused_until=0, backoff=0, saved=0, reason="")
@@ -76,6 +86,126 @@ class BgCacheTests(unittest.TestCase):
         self.assertEqual(self.fetched, ["orig"])
         self.assertEqual(self.ids(), {"ASGORE|Toby Fox": "orig"})
         self.assertEqual(serve_web.bg_missing(), [])
+
+    HOME = [("box", "013. Home (Music Box) (UNDERTALE Soundtrack) - Toby Fox"),
+            ("home", "012. Home (UNDERTALE Soundtrack) - Toby Fox")]
+
+    def home(self):
+        """Two official uploads, both 128s; only the audio tells them apart."""
+        self.tracks.append({"t": "Home", "a": "Toby Fox", "album": "UNDERTALE Soundtrack", "ms": 123000})
+        serve_web.yt_search = lambda q: {"results": [video(i, t, "Toby Fox", 128) for i, t in self.HOME]}
+        serve_web.verify_upload = lambda vid, info: {
+            "match": vid == "home", "distance": 0.22 if vid == "home" else 0.45, "secs": 127.6,
+            "mix": 0.97 if vid == "home" else None}
+
+    def test_the_preview_decides_between_lookalikes(self):
+        self.home()
+        serve_web.bg_step(now=1000)
+        self.assertEqual(self.ids(), {"Home|Toby Fox": "home"})
+
+    def test_nothing_plays_when_no_upload_is_the_recording(self):
+        self.home()
+        serve_web.verify_upload = lambda vid, info: {"match": False, "distance": 0.48, "secs": 123}
+        serve_web.bg_step(now=1000)
+        self.assertEqual(serve_web.read_trackids(), {})
+        self.assertEqual(serve_web.bg_status()["failed"][0]["error"], serve_web.NO_MATCH)
+
+    def test_a_weak_mix_or_a_long_gap_is_not_sure(self):
+        self.home()
+        for check in ({"mix": 0.37, "secs": 123}, {"mix": 0.76, "secs": 104}):
+            serve_web.verify_upload = lambda vid, info: dict(check, match=True, distance=0.2)
+            pick = serve_web.pick_song(self.tracks[0], lambda vid: vid + ".mp3")
+            self.assertFalse(pick["sure"], check)
+
+    def test_rejected_uploads_are_deleted_but_only_our_own(self):
+        self.home()
+        serve_web.verify_upload = lambda vid, info: (
+            {"match": True, "distance": 0.2, "mix": 0.95, "secs": 123} if vid == "home"
+            else {"match": False, "distance": 0.48, "secs": 123})
+        rows = [{"source": "youtube", "id": i, "title": "Home", "artist": "Toby Fox", "dur": 123,
+                 "score": 9.0} for i in ("mine", "new", "home")]
+        saved, serve_web.song_candidates = serve_web.song_candidates, lambda info: (rows, False, False)
+        self.addCleanup(setattr, serve_web, "song_candidates", saved)
+        open(os.path.join(self.tmp, "mine.mp3"), "wb").close()     # there before
+        pick = serve_web.pick_song(self.tracks[0], lambda vid: serve_web._bg_fetch(None, vid))
+        self.assertEqual(pick["id"], "home")
+        songs = lambda: sorted(f for f in os.listdir(self.tmp) if f.endswith(".mp3"))
+        for _ in range(100):        # tidied in the background
+            if songs() == ["home.mp3", "mine.mp3"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(songs(), ["home.mp3", "mine.mp3"])
+
+    def test_a_waiting_listener_gets_the_best_so_far_and_it_is_checked_again(self):
+        self.home()
+        serve_web.verify_upload = lambda vid, info: {"match": True, "distance": 0.2, "mix": 0.7, "secs": 123}
+        pick = serve_web.pick_song(self.tracks[0], lambda vid: vid + ".mp3", patience=1e-9)
+        self.assertEqual((pick["sure"], pick["hurried"]), (False, True))
+        serve_web.remember_pick("k", pick)
+        self.assertEqual(serve_web._json_map(serve_web.MATCHED)["k"]["at"], 0)
+
+    def test_ids_from_other_sites_lead_back_to_their_page(self):
+        url = serve_web._elsewhere_url
+        self.assertEqual(url("dailymotion-xlkx2"), "https://www.dailymotion.com/video/xlkx2")
+        self.assertEqual(url("bandcamp-some-band_a-song"), "https://some-band.bandcamp.com/track/a-song")
+        self.assertEqual(url("archiveorg-an_item-1"), "https://archive.org/details/an_item-1")
+        for other in ("dQw4w9WgXcQ", "sc-12", "ng-3", "bandcamp-x", "dailymotion-"):
+            self.assertIsNone(url(other), other)
+        self.assertTrue(all(len(p) + 1 > 9 for p in serve_web.ELSEWHERE))
+        self.assertEqual(serve_web._elsewhere_row("archiveorg-", "../x", "t", "a"), [])
+
+    def test_another_site_is_used_only_when_its_audio_matches(self):
+        self.home()
+        other = {"source": "elsewhere", "id": "dailymotion-x1", "title": "Home", "artist": "Fan",
+                 "dur": 123, "score": 4.0}
+        serve_web.elsewhere_candidates = lambda info: [other]
+        miss = {"match": False, "distance": 0.48, "secs": 123}
+        for check in ({"match": None}, miss):
+            serve_web.verify_upload = lambda vid, info: check if vid == other["id"] else miss
+            with self.assertRaisesRegex(RuntimeError, serve_web.NO_MATCH):
+                serve_web.pick_song(self.tracks[0], lambda vid: vid + ".mp3")
+        good = {"match": True, "distance": 0.2, "mix": 0.95, "secs": 123}
+        serve_web.verify_upload = lambda vid, info: good if vid == other["id"] else miss
+        pick = serve_web.pick_song(self.tracks[0], lambda vid: vid + ".mp3")
+        self.assertEqual((pick["id"], pick["sure"]), (other["id"], True))
+
+    def test_another_site_does_not_replace_a_better_match(self):
+        self.home()
+        checks = {"dailymotion-x1": {"match": True, "distance": 0.3, "mix": 0.86, "secs": 123}}
+        serve_web.verify_upload = lambda vid, info: checks.get(
+            vid, {"match": True, "distance": 0.1, "mix": 0.78, "secs": 123})
+        asked = []
+        serve_web.elsewhere_candidates = lambda info: asked.append(1) or [
+            {"source": "elsewhere", "id": "dailymotion-x1", "title": "Home", "artist": "", "score": 4.0}]
+        pick = serve_web.pick_song(self.tracks[0], lambda vid: vid + ".mp3")
+        self.assertNotEqual(pick["id"], "dailymotion-x1")
+        self.assertTrue(asked)
+
+    def test_another_sites_403_does_not_pause_youtube(self):
+        self.home()
+        serve_web.verify_upload = lambda vid, info: {"match": False, "distance": 0.48, "secs": 123}
+        serve_web.elsewhere_candidates = lambda info: [
+            {"source": "elsewhere", "id": "dailymotion-x1", "title": "Home", "artist": "", "score": 4.0}]
+        self.dead["dailymotion-x1"] = "HTTP Error 403: Forbidden"
+        serve_web.bg_step(now=1000)
+        self.assertIn("dailymotion-x1", self.fetched)
+        self.assertEqual(serve_web._bg["paused_until"], 0)
+
+    def test_an_old_wrong_match_is_replaced(self):
+        self.home()
+        open(os.path.join(self.tmp, "box.mp3"), "wb").close()
+        serve_web.write_trackids({"Home|Toby Fox": "box"})
+        serve_web.bg_step(now=1000)
+        self.assertEqual(self.ids(), {"Home|Toby Fox": "home"})
+        self.assertEqual(serve_web.bg_step(now=1100), serve_web.BG_IDLE, "checked once, not forever")
+
+    def test_a_right_old_match_is_kept_without_asking_youtube(self):
+        self.home()
+        open(os.path.join(self.tmp, "home.mp3"), "wb").close()
+        serve_web.write_trackids({"Home|Toby Fox": "home"})
+        serve_web.yt_search = lambda q: self.fail("no search needed")
+        serve_web.bg_step(now=1000)
+        self.assertEqual((self.fetched, self.ids()), ([], {"Home|Toby Fox": "home"}))
 
     def test_a_dead_candidate_falls_through_to_the_next(self):
         self.tracks.append({"t": "Song", "a": "Band"})

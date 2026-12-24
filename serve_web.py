@@ -2,6 +2,9 @@
 """serve_web.py - Kotassium as a plain website for fast iteration."""
 import argparse, base64, gzip, hashlib, hmac, html, http.cookiejar, http.cookies, ipaddress, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
+import audiomatch
+import concurrent.futures
+import matching
 import playlist_sync
 import updater
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1164,6 +1167,531 @@ def rank_videos(videos, title, artist="", dur=0, fallback=False):
     scored.sort(key=lambda t: (-t[0], t[1]))
     return [v for _, _, v in scored]
 
+# ------------------------------------------------ picking the right upload
+_ytm_pause = 0.0        # YouTube Music refused us: leave it alone until then
+YTM_COOLDOWN = 600
+_searches = {}          # (lane, query) -> (time, rows)
+_refs = {}              # Spotify id -> (fingerprint, samples) of its preview
+_fp_slots = threading.Semaphore(2)   # decoding is CPU work; leave playback some
+TRACKMETA = os.path.join(STATE, "trackmeta.json")   # song -> Spotify id, explicit, ms
+MATCHED = os.path.join(STATE, "matched.json")       # song -> id last checked, and how
+_refilled = set()
+NO_MATCH = "no upload matches this recording"
+
+def ytm_search(q):
+    """Songs from YouTube Music's catalogue: the label's own recordings, with
+    album, length and an explicit flag. Playable as ordinary YouTube ids."""
+    body = {"context": {"client": {"clientName": "WEB_REMIX", "hl": "en", "gl": "US",
+                                   "clientVersion": "1.20250310.01.00"}},
+            "query": q, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA=="}
+
+    def fetch():
+        global _ytm_pause
+        if time.time() < _ytm_pause:
+            raise RateLimited("youtube music: still refused")
+        req = urllib.request.Request(
+            "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": audiomatch.UA,
+                     "Origin": "https://music.youtube.com"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429):
+                _ytm_pause = time.time() + YTM_COOLDOWN
+                raise RateLimited("youtube music: HTTP %d" % e.code) from None
+            raise
+
+    out = []
+
+    def item(v):
+        vid = (v.get("playlistItemData") or {}).get("videoId")
+        cols = [(c.get("musicResponsiveListItemFlexColumnRenderer") or {}).get("text") or {}
+                for c in v.get("flexColumns") or []]
+        text = ["".join(r.get("text", "") for r in c.get("runs") or []) for c in cols]
+        if not vid or len(text) < 2:
+            return
+        parts = text[1].split(" \u2022 ")
+        dur = 0
+        if re.fullmatch(r"\d+(:\d\d)+", parts[-1]):
+            for n in parts.pop().split(":"):
+                dur = dur * 60 + int(n)
+        out.append({"source": "youtube", "kind": "song", "id": vid, "title": text[0],
+                    "artist": parts[0].strip(), "album": parts[1] if len(parts) > 1 else "",
+                    "dur": dur, "explicit": "MUSIC_EXPLICIT_BADGE" in json.dumps(v.get("badges") or ""),
+                    "full": True})
+
+    def walk(o):
+        if isinstance(o, dict):
+            if "musicResponsiveListItemRenderer" in o:
+                item(o["musicResponsiveListItemRenderer"])
+            else:
+                for x in o.values():
+                    walk(x)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x)
+
+    walk(fetch())
+    return {"results": out}
+
+# ----------------------------------------------- places other than YouTube
+# Asked only when YouTube has no upload that passes the audio check. An id is
+# prefix + what the site calls the track; every prefix is long enough that no
+# 11-character YouTube id can start with it and be mistaken for one.
+ELSEWHERE = {"dailymotion-": "https://www.dailymotion.com/video/%s",
+             "bandcamp-": "https://%s.bandcamp.com/track/%s",
+             "archiveorg-": "https://archive.org/details/%s"}
+
+def _elsewhere_url(vid):
+    """The page yt-dlp downloads `vid` from, or None for any other id."""
+    for prefix, url in ELSEWHERE.items():
+        if vid.startswith(prefix):
+            name = vid[len(prefix):]
+            if prefix == "bandcamp-":       # a subdomain holds no underscore
+                band, _, slug = name.partition("_")
+                return url % (band, slug) if band and slug else None
+            return url % name if name else None
+    return None
+
+def _get_json(url, body=None):
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body else None,
+                                 headers={"User-Agent": UA, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+def _elsewhere_row(prefix, name, title, artist, dur=0, album=""):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,150}", name or ""):
+        return []       # the library's file names allow nothing else
+    text = lambda v: " ".join(map(str, v)) if isinstance(v, list) else str(v or "")
+    return [{"source": "elsewhere", "id": prefix + name, "title": text(title),
+             "artist": text(artist), "album": text(album), "dur": int(dur or 0)}]
+
+def dailymotion_search(q):
+    j = _get_json("https://api.dailymotion.com/videos?limit=20&fields=id,title,duration,"
+                  "owner.screenname&search=" + urllib.parse.quote(q))
+    return {"results": [r for v in j.get("list") or [] for r in _elsewhere_row(
+        "dailymotion-", v.get("id"), v.get("title"), v.get("owner.screenname"), v.get("duration"))]}
+
+def bandcamp_search(q):
+    j = _get_json("https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic",
+                  {"search_text": q, "search_filter": "t", "full_page": False, "fan_id": None})
+    out = []
+    for v in (j.get("auto") or {}).get("results") or []:
+        m = re.match(r"https://([\w-]+)\.bandcamp\.com/track/([\w-]+)$", v.get("item_url_path") or "")
+        if m:
+            out += _elsewhere_row("bandcamp-", "%s_%s" % m.groups(), v.get("name"),
+                                  v.get("band_name"), album=v.get("album_name"))
+    return {"results": out}
+
+def archive_search(q):
+    ask = "title:(%s) AND mediatype:audio" % " ".join(matching.words(q))
+    j = _get_json("https://archive.org/advancedsearch.php?fl[]=identifier&fl[]=title&fl[]=creator"
+                  "&rows=10&output=json&q=" + urllib.parse.quote(ask))
+    return {"results": [r for v in (j.get("response") or {}).get("docs") or [] for r in _elsewhere_row(
+        "archiveorg-", v.get("identifier"), v.get("title"), v.get("creator"))]}
+
+def elsewhere_candidates(info):
+    """Uploads on other sites. Only the audio check can vouch for them, so
+    without ffmpeg or a Spotify id to compare with there is nothing to offer."""
+    if not FFMPEG or not info.get("sid"):
+        return []
+    t, a, album = (info.get(k) or "" for k in ("t", "a", "album"))
+    names = [n.strip() for n in a.split(",") if n.strip()] or [""]
+    # "Kinderszenen, Op. 15: VII. Traumerei - Live": people name the last part.
+    short = re.sub(r"^\s*[IVXLC]+\.\s*", "", re.split(r"\s-\s", t)[0].rpartition(":")[2]).strip() or t
+    asks = list(dict.fromkeys("%s %s" % (n, x) for n in dict.fromkeys((names[0], names[-1]))
+                              for x in (t, short)))
+    rows = []
+    for lane, fn in (("dailymotion", dailymotion_search), ("bandcamp", bandcamp_search),
+                     ("archive", archive_search)):
+        for q in asks:
+            try:
+                rows += _search_rows(lane, fn, q)
+            except Exception:
+                break
+    want = (info.get("ms") or 0) / 1000.0
+    title = matching.words(short)
+    return matching.rank([c for c in rows if matching.coverage(title, matching.words(c["title"])) >= 0.5
+                          and not (want and c["dur"] and abs(c["dur"] - want) > 15)],
+                         info, limit=12)
+
+def _search_rows(lane, fn, q):
+    """The same question gets the same answer for an hour: YouTube refuses
+    addresses that ask too often."""
+    hit = _searches.get((lane, q))
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    rows = fn(q).get("results") or []
+    if rows:
+        if len(_searches) > 500:
+            _searches.clear()
+        _searches[(lane, q)] = (time.time(), rows)
+    return rows
+
+def _json_map(path):
+    m = _read_json(path)
+    return m if isinstance(m, dict) else {}
+
+def _update_map(path, rows):
+    with _lock:
+        m = _json_map(path)
+        m.update(rows)
+        _write_json(path, m)
+
+def _meta_key(t, a, album):
+    return "|".join((t or "", a or "", album or ""))
+
+def note_track_meta(tracks):
+    """Keep what a Spotify resolve knows beyond the playlist row. It lives in a
+    side file, not in the row: rows are merged between devices, and an extra
+    field would make the same song look different on two versions."""
+    rows = {}
+    for t in tracks:
+        sid = (t.get("uri") or "").rpartition(":")[2]
+        if sid:
+            rows.setdefault(_meta_key(t["title"], t["artist"], t.get("album")), {
+                "sid": sid, "explicit": t.get("explicit"), "ms": int(round(t.get("dur", 0) * 1000))})
+    if rows:
+        _update_map(TRACKMETA, rows)
+
+def song_info(track):
+    """The track with its Spotify id, explicit flag and real length. The page's
+    own `ms` cannot be trusted: it is overwritten with the length of whatever
+    file was loaded, wrong ones included."""
+    import spotify_get
+    out = {k: track.get(k) for k in ("t", "a", "album", "ms")}
+    key = _meta_key(out["t"], out["a"], out["album"])
+    meta = _json_map(TRACKMETA).get(key)
+    if not meta:
+        want = playlist_sync.track_key(track)
+        for e in playlist_sync.materialize(load_state()):
+            row = next((r for r in e.get("tracks") or [] if playlist_sync.track_key(r) == want
+                        and (r.get("album") or "") == (out["album"] or "")), None)
+            if not row:
+                continue
+            out["ms"] = row.get("ms") or out["ms"]
+            url = e.get("url") or ""
+            if "spotify" in url and url not in _refilled:
+                _refilled.add(url)      # a playlist saved before ids were kept
+                try:
+                    note_track_meta(spotify_get.resolve(url)[1])
+                except Exception as ex:
+                    print("[kotassium-web] track ids: %s" % str(ex)[:160], flush=True)
+                meta = _json_map(TRACKMETA).get(key)
+            break
+    if not meta:
+        try:
+            hit = spotify_get.find_track(out["t"] or "", out["a"] or "", out["album"] or "",
+                                         (out["ms"] or 0) / 1000.0)
+        except Exception:
+            hit = None
+        if hit:
+            meta = {"sid": hit["uri"].rpartition(":")[2], "explicit": hit.get("explicit"),
+                    "ms": int(round(hit["dur"] * 1000))}
+            _update_map(TRACKMETA, {key: meta})
+    return dict(out, **(meta or {}))
+
+def _preview_ref(sid):
+    if sid not in _refs:
+        clip, err = None, None
+        for n in range(3):
+            try:
+                clip = audiomatch.spotify_preview(sid)
+                break
+            except Exception as e:
+                err = e
+                time.sleep(1 + n)
+        else:
+            raise err
+        ref = (b"", None)
+        if clip:
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "preview.mp3")
+                with open(p, "wb") as f:
+                    f.write(clip)
+                ref = (audiomatch.fingerprint(FFMPEG, p, run_proc),
+                       audiomatch.samples(FFMPEG, p, run_proc))
+        if len(_refs) > 200:
+            _refs.clear()
+        _refs[sid] = ref
+    return _refs[sid]
+
+def verify_upload(vid, info):
+    """Compare a downloaded file with Spotify's preview of the song. `match`
+    None = cannot tell (no preview, or no ffmpeg on Android); `retry` = for a
+    reason that will pass."""
+    f = track_path(vid)
+    if not f or not FFMPEG:
+        return {"match": None}
+    try:
+        ref, clip = _preview_ref(info["sid"]) if info.get("sid") else (b"", None)
+        with _fp_slots:
+            full = audiomatch.fingerprint(FFMPEG, f, run_proc)
+    except Exception as e:
+        print("[kotassium-web] preview check: %s" % str(e)[:160], flush=True)
+        return {"match": None, "retry": True}
+    secs = round(len(full) / 4.0 / audiomatch.FPS, 1)
+    if min(len(ref), len(full)) < audiomatch.MIN_BYTES:
+        return {"match": None, "secs": secs}
+    d, at = audiomatch.align(ref, full)
+    out = {"match": d < audiomatch.THRESHOLD, "distance": round(d, 3), "secs": secs}
+    if out["match"]:
+        lead = min(1.0, at)
+        with _fp_slots:
+            part = audiomatch.samples(FFMPEG, f, run_proc, at - lead, len(clip) / audiomatch.RATE + 2)
+        out["mix"] = audiomatch.same_mix(clip, part, lead)
+    return out
+
+def song_candidates(info):
+    """(ranked candidates, twin, partial). `partial`: the catalogue refused, so
+    the ranking lacks its best evidence. A refusal by YouTube search itself
+    raises RateLimited, unless the catalogue already answered."""
+    t, a, album = info.get("t") or "", info.get("a") or "", info.get("album") or ""
+    first, partial = a.split(",")[0], [False]
+
+    def songs(q):
+        if partial[0]:
+            return []
+        try:
+            return _search_rows("ytmusic", ytm_search, " ".join(q.split()))
+        except Exception:
+            partial[0] = True
+            return []
+
+    def videos(q, needed=False):
+        try:
+            return _search_rows("youtube", yt_search, " ".join(q.split()))
+        except Exception:
+            if needed:
+                raise
+            return []
+
+    def sure(rows):
+        return any(matching.score(c, info) >= matching.SURE for c in rows)
+
+    cat = list(songs("%s %s %s" % (first, t, album)))
+    if not sure(cat):
+        cat += songs(first + " " + t)
+        if first != a:      # classical, collaborations: the performer is not first
+            cat += songs(a + " " + t)
+    vids = list(videos(a + " " + t, needed=not cat))
+    if not sure(cat) and album and album != t:
+        vids += videos("%s %s %s" % (first, t, album))
+    twin = matching.has_twin(cat, info)
+    if (twin and not sure(cat)) or (partial[0] and info.get("explicit") is False):
+        word = " explicit" if info["explicit"] else " clean"
+        vids += videos(a + " " + t + word)
+        cat += songs(first + " " + t + word)
+    return matching.rank(cat + vids, info), twin, partial[0]
+
+def deeper_candidates(info):
+    """A second look when nothing found was the recording: ask by performer and
+    by album. A classical row is credited to the composer first, and a label
+    may file the track under a compilation."""
+    t, a, album = (info.get(k) or "" for k in ("t", "a", "album"))
+    names = [n.strip() for n in a.split(",") if n.strip()]
+    rows = []
+    try:
+        for q in ["%s %s %s" % (n, t, album) for n in names[-2:]] + [
+                "%s %s" % (names[-1] if names else "", t), "%s %s" % (t, album)]:
+            rows += _search_rows("ytmusic", ytm_search, " ".join(q.split()))
+    except Exception:
+        pass
+    try:
+        for n in names[1:3]:
+            rows += _search_rows("youtube", yt_search, "%s %s" % (n, t))
+        rows += _search_rows("youtube", yt_search, "%s %s" % (t, album))
+    except Exception:
+        pass
+    try:        # some recordings are only there; the audio check vets them too
+        rows += _search_rows("soundcloud", sc_search, "%s %s" % (names[0] if names else "", t))[:8]
+    except Exception:
+        pass
+    return matching.rank(rows, info, limit=20)
+
+_held = {}      # upload id -> picks using its file right now; under _lock
+
+def _drop_rejects(mine, keep):
+    """Delete the uploads a pick downloaded and did not choose. A file another
+    pick is using, or that a song is saved under, stays."""
+    with _lock:
+        saved = set(read_trackids().values())
+        for vid in mine:
+            _held[vid] = _held.get(vid, 1) - 1
+            if _held[vid] > 0 or vid == keep or vid in saved:
+                continue
+            del _held[vid]
+            f = track_path(vid)
+            for p in (f, f and os.path.join(LIB, vid + "_preview" + audio_ext(f))):
+                try:
+                    os.remove(p or "")
+                except OSError:
+                    pass
+
+def pick_song(track, fetch, stop=(), patience=None):
+    """Choose, download and check an upload. Returns {id, file, sure}; `sure`
+    is False when something passing got in the way or nothing matched, so the
+    background cache looks again later. An error from `fetch` that matches
+    `stop` ends the search instead of settling for a worse upload. With
+    `patience`, a doubtful match is accepted after that many seconds."""
+    mine, keep = set(), None
+
+    def get(c):
+        with _lock:
+            new = not track_path(c["id"])
+            if new or c["id"] in _held:
+                mine.add(c["id"])
+                _held[c["id"]] = _held.get(c["id"], 0) + 1
+        return fetch(c["id"])
+
+    # A second download runs while the first is being checked, but only once
+    # the favourite has failed: most songs need just the one.
+    ex = concurrent.futures.ThreadPoolExecutor(2)
+    try:
+        pick = _pick_song(track, lambda c: ex.submit(get, c), stop, patience)
+        keep = pick["id"]
+        with _lock:     # remember_pick saves it a moment from now
+            _held[keep] = _held.get(keep, 0) + 1
+        return pick
+    finally:
+        def tidy():     # a spare download may still be running: nobody waits for it
+            ex.shutdown(cancel_futures=True)
+            _drop_rejects(mine, keep)
+        threading.Thread(target=tidy, daemon=True).start()
+
+def _pick_song(track, start, stop, patience):
+    began, ahead = time.time(), {}
+    info = song_info(track)
+    cands, twin, partial = song_candidates(info)
+    best, seen, failed, last, tried = None, set(), [], "", 0
+
+    def attempt(c):
+        """True when the search is over."""
+        nonlocal best, last, tried
+        seen.add(c["id"])
+        try:
+            name = (ahead.pop(c["id"], None) or start(c)).result()
+        except Exception as e:
+            last = str(e)[:160]
+            # Only YouTube's refusals are a reason to wait: the other sites are
+            # a second choice, and their errors say nothing about YouTube.
+            if c.get("source") == "youtube" and any(p.search(last) for p in stop):
+                raise RuntimeError(last) from None
+            failed.append(c)
+            return False
+        tried += 1
+        check = verify_upload(c["id"], info)
+        if c.get("source") == "elsewhere" and check["match"] is not True:
+            return False
+        q, solid = matching.judge(c, check, info, twin)
+        got = {"id": c["id"], "file": name, "score": c["score"], "q": q, "match": check["match"],
+               "retry": bool(check.get("retry")), "distance": check.get("distance"),
+               "mix": check.get("mix"), "solid": solid, "secs": check.get("secs"),
+               "upload": {k: c.get(k) for k in ("title", "artist", "album", "dur", "kind", "explicit")}}
+        if c.get("source") == "elsewhere" and best and best["match"] and q <= best["q"]:
+            return False    # a stranger's copy has to be the better one
+        if not best or solid or q > best["q"]:
+            best = got
+        # Nothing to compare with: the ranking is all we have.
+        return solid or (check["match"] is None and not check.get("retry"))
+
+    def sweep(rows, limit, gap=5):
+        before = tried
+        rows = [c for c in rows if c["id"] not in seen]
+        for i, c in enumerate(rows):
+            if hurried():
+                return True
+            if tried - before >= limit or (best and best["match"] and c["score"] < best["score"] - gap):
+                return False
+            if seen:
+                for n in rows[i:i + 2]:
+                    if n["id"] not in ahead and tried - before + rows.index(n) - i < limit:
+                        ahead[n["id"]] = start(n)
+            if attempt(c):
+                return True
+        return False
+
+    def settled():
+        """The catalogue's own entry, at the right length, and close enough
+        that only another master could be closer."""
+        return bool(best and best["match"] and best["score"] >= matching.SURE
+                    and (best["mix"] is None or best["mix"] >= 0.8)
+                    and not (info.get("ms") and best["secs"]
+                             and abs(best["secs"] - info["ms"] / 1000.0) > 3))
+
+    def hurried():
+        return bool(patience and best and best["match"] and time.time() - began > patience)
+
+    done = sweep(cands, 5)
+    done = done or settled()
+    if not done:
+        done = sweep(deeper_candidates(info), 6)
+    if not done:
+        # These sites name things loosely, so a low score is no reason to skip.
+        done = sweep(elsewhere_candidates(info), 5, gap=9)
+    if not done and failed:
+        # A stand-in is about to win only because a better one would not load.
+        again = [c for c in failed if (not best or c["score"] > best["score"] - 2
+                                                                  or not best["match"])][:2]
+        for c in again:
+            if attempt(c):
+                break
+    if not best:
+        raise RuntimeError(last or "no source found")
+    if best["match"] is False:
+        # Every upload was compared and none is this recording: silence beats
+        # another song under this title.
+        raise RuntimeError(NO_MATCH)
+    fits = not (info.get("ms") and best["secs"]) or abs(best["secs"] - info["ms"] / 1000.0) <= 10
+    best["sure"] = (not best["retry"] and not partial and (best["solid"] or not failed)
+                    and fits and (best["mix"] is None or best["mix"] >= 0.5))
+    if hurried() and not best["solid"]:
+        best["sure"], best["hurried"] = False, True
+    return best
+
+def remember_pick(key, pick):
+    with _lock:
+        m = read_trackids()
+        m[key] = pick["id"]
+        write_trackids(m)
+    _update_map(MATCHED, {key: {"id": pick["id"], "sure": bool(pick["sure"]),
+                                "at": 0 if pick.get("hurried") else int(time.time())}})
+
+def job_start_pick(track):
+    """The page's way to pick_song: a job, because it downloads."""
+    key = playlist_sync.track_key(track)
+    label = "pick:" + key
+    existing = job_running(label)
+    if existing:
+        return existing
+    jid = job_new(label)
+    _job_hook_fire()
+
+    def fetch(vid):
+        for n in range(3):      # one-off 403s are common; a stand-in is worse
+            try:
+                return ytdl(vid, lambda p: job_update(jid, pct=round(p, 1)))
+            except Exception as e:
+                if n == 2 or not _PASSING_MARKS.search(str(e)):
+                    raise
+                time.sleep(2 * (n + 1))
+
+    def work():
+        try:
+            job_update(jid, status="running")
+            pick = pick_song(track, fetch, patience=90)     # someone is waiting
+            remember_pick(key, pick)
+            job_update(jid, status="done", pct=100.0, file=pick["file"], vid=pick["id"])
+        except Exception as e:
+            job_update(jid, status="error", error=str(e)[:200])
+        finally:
+            _job_hook_fire()
+
+    threading.Thread(target=work, daemon=True).start()
+    return jid
+
 def ng_resolve(mid):
     """The CDN mp3 for a Newgrounds audio id, plus what the page knows."""
     mid = re.sub(r"\D", "", str(mid or ""))
@@ -1359,6 +1887,23 @@ def _take_download(vid, progress=None):
                 return os.path.basename(out)
     return None
 
+def _keep_audio(vid):
+    """Turn a finished .yt_<id>.<anything> into .yt_<id>.mp3, or remove it."""
+    for f in os.listdir(LIB):
+        if f.startswith(".yt_" + vid + "."):
+            src, out = os.path.join(LIB, f), os.path.join(LIB, ".out_" + vid + ".mp3")
+            try:
+                if not f.endswith(".part"):
+                    rc = run_proc([FFMPEG, "-y", "-v", "error", "-nostdin", "-i", src, "-map", "0:a:0",
+                                   "-vn", "-b:a", "128k", out], timeout=180,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if rc == 0 and os.path.getsize(out) > 0:
+                        os.replace(out, os.path.join(LIB, ".yt_" + vid + ".mp3"))
+            finally:
+                for p in {src, out} - {os.path.join(LIB, ".yt_" + vid + ".mp3")}:
+                    if os.path.exists(p):
+                        os.remove(p)
+
 def _ytdl_inproc(vid, progress=None):
     """Download without a subprocess (Android).
 
@@ -1463,7 +2008,10 @@ def ytdl(vid, progress=None):
         return ng_fetch(vid, progress)  # Newgrounds hands out the mp3 itself
     if vid.startswith("sc-"):
         return sc_fetch(vid, progress)  # SoundCloud assembles its own HLS
+    elsewhere = _elsewhere_url(vid)
     if YTDLP_INPROC:
+        if elsewhere:
+            raise RuntimeError("this upload needs ffmpeg")
         return _ytdl_inproc(vid, progress)
     if not YTDLP:
         raise RuntimeError("yt-dlp not found")
@@ -1476,6 +2024,12 @@ def ytdl(vid, progress=None):
     # .m4a was kept instead.
     cmd = YTDLP + ["-f", YT_AUDIO_FORMAT, "-x", "--audio-format", "mp3", "--audio-quality", "128K",
                    "--ffmpeg-location", FFMPEG, "--no-overwrites", "--newline", "-o", tmp]
+    if elsewhere:
+        # Often video only. -x needs an ffprobe that can read the picture, so
+        # the file is taken as it comes and _keep_audio drops the picture.
+        cmd = YTDLP + ["-f", "bestaudio/best[height<=480]/best", "--fixup", "never",
+                       "--playlist-items", "1", "--max-filesize", "300M",
+                       "--ffmpeg-location", FFMPEG, "--no-overwrites", "--newline", "-o", tmp]
     env = None
     ca = _macos_ca_bundle()
     if ca:
@@ -1485,7 +2039,7 @@ def ytdl(vid, progress=None):
         env = dict(os.environ)
         env["SSL_CERT_FILE"] = ca
         env.pop("SSL_CERT_DIR", None)
-    cmd.append("https://www.youtube.com/watch?v=" + vid)
+    cmd.append(elsewhere or "https://www.youtube.com/watch?v=" + vid)
     popen_kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, bufsize=1, env=env)
     if os.name == "posix":
@@ -1509,6 +2063,8 @@ def ytdl(vid, progress=None):
         watchdog.cancel()
         with _procs_lock:
             _procs.discard(p)
+    if elsewhere:
+        _keep_audio(vid)
     name = _take_download(vid, progress)
     if not name:
         raise RuntimeError(last_err or "yt-dlp failed")
@@ -2035,6 +2591,15 @@ def handle_post(path, params, raw, hdr):
         # next launch. Returns immediately with state=checking; the page polls
         # /api/update until it settles.
         return 200, "application/json", json.dumps(updater.check_async()).encode(), None, False
+    if path == "/api/pick":
+        try:
+            j = json.loads(raw.decode("utf-8", "replace") or "{}")
+            track = {"t": str(j["t"])[:300], "a": str(j.get("a") or "")[:300],
+                     "album": str(j.get("album") or "")[:300], "ms": int(j.get("ms") or 0)}
+        except Exception:
+            return 400, "application/json", b'{"error":"bad_request"}', None, False
+        _interactive_at[0] = time.time()
+        return 200, "application/json", json.dumps({"job": job_start_pick(track)}).encode(), None, False
     if path == "/api/trackids":
         # Merge what the page learned (a track played -> the id that was
         # downloaded for it). An empty id forgets the pairing, which is what
@@ -2290,6 +2855,7 @@ def handle(path, params, hdr):
             import spotify_get
             m = re.search(r"(?:open\.)?spotify\.com/(?:intl-[a-z]{2}/)?(playlist|album|track)/([A-Za-z0-9]+)", link)
             name, tracks = spotify_get.resolve(link)
+            note_track_meta(tracks)
             # A playlist's own square image lives on the playlist, not on any
             # of its tracks, so ask Spotify for it and keep the first track's
             # album art as the fallback when that extra call fails.
@@ -2685,17 +3251,14 @@ def bg_missing():
 
 
 def bg_candidates(track):
-    """Ids to try for a song, best first - the same lanes and ranking as the
-    page's findCandidates, so the file it caches is the one play would pick."""
+    """Ids for a song YouTube does not have (pick_song handles the rest), or
+    the one the row names itself. The same lanes as the page's findCandidates."""
     direct = _direct_id(track)
     if direct:
         return [direct]
     t, a = track.get("t") or "", track.get("a") or ""
     q = (a + " " + t).strip()
     dur = (float(track.get("ms") or 0)) / 1000
-    yt = rank_videos(yt_search(q)["results"], t, a, dur)
-    if yt:
-        return [v["id"] for v in yt[:3]]
     ng = ng_search(q, t, a).get("results") or []
     if ng:
         return [ng[0]["id"]]
@@ -2722,6 +3285,25 @@ def bg_cache_one(track):
     """Cache one song and remember which id it was saved under. Raises
     RateLimited when YouTube refused, RuntimeError when nothing worked."""
     key = playlist_sync.track_key(track)
+    if not _direct_id(track):
+        try:
+            pick = pick_song(track, lambda vid: _bg_fetch(track, vid),
+                             stop=(_RATE_MARKS, _PASSING_MARKS))
+        except RateLimited:
+            raise
+        except Exception as e:
+            why = str(e)[:160]
+            if _RATE_MARKS.search(why) or "HTTP Error 403" in why:
+                raise RateLimited(why) from None
+            if why == NO_MATCH:     # the lanes below cannot do better
+                raise
+            if why != "no source found":
+                # The pick is fine and the next candidate is a worse match:
+                # retry this one later rather than cache the wrong recording.
+                raise RuntimeError(why) from None
+        else:
+            remember_pick(key, pick)
+            return pick["id"]
     try:
         ids = bg_candidates(track)
     except RateLimited:
@@ -2753,6 +3335,61 @@ def bg_cache_one(track):
     raise RuntimeError(last or "download failed")
 
 
+BG_RECHECK = 24 * 3600         # an unsure pick gets another look after this
+
+
+def bg_unchecked(now):
+    """Playlist songs on disk whose upload was never compared with Spotify's
+    preview (picked by an older version), or was picked without certainty."""
+    have, ids, done = library_ids(), read_trackids(), _json_map(MATCHED)
+    seen, out = set(), []
+    for entry in playlist_sync.materialize(load_state()):
+        for t in entry.get("tracks") or []:
+            key = playlist_sync.track_key(t)
+            vid = ids.get(key)
+            if key in seen or _direct_id(t) or vid not in have or vid.startswith(("ng-", "sc-")):
+                continue
+            seen.add(key)
+            m = done.get(key) or {}
+            if m.get("id") != vid or (not m.get("sure") and now - m.get("at", 0) > BG_RECHECK):
+                out.append(t)
+    return out
+
+
+def bg_recheck_one(track):
+    """Keep the saved upload if it is this recording, else pick again. Returns
+    True when YouTube was asked, so the caller spaces that out."""
+    key = playlist_sync.track_key(track)
+    vid = read_trackids().get(key)
+    info = song_info(track)
+    check = verify_upload(vid, info)
+    off = abs(check.get("secs", 0) - (info.get("ms") or 0) / 1000.0) if info.get("ms") else 0
+    good = check["match"] and off <= 5 and (check["distance"] < 0.25 if check.get("mix") is None
+                                            else check["mix"] >= matching.SAME_MIX)
+    if good and info.get("explicit") is False:
+        # The preview cannot hear a swear word outside its 30s.
+        cands, twin, _ = song_candidates(info)
+        good = not twin or any(c["id"] == vid and c["score"] >= 8 for c in cands)
+    if good or (check["match"] is None and not check.get("retry")):
+        remember_pick(key, {"id": vid, "sure": True})
+        return info.get("explicit") is False
+    try:
+        pick = pick_song(track, lambda v: _bg_fetch(track, v), stop=(_RATE_MARKS, _PASSING_MARKS))
+    except RuntimeError as e:
+        if str(e) != NO_MATCH:
+            raise
+        if check["match"] is False:     # it was another song all along
+            with _lock:
+                m = read_trackids()
+                m.pop(key, None)
+                write_trackids(m)
+        raise
+    if pick["id"] != vid:
+        print("[kotassium-web] cache: %s: replaced %s with %s" % (key[:80], vid, pick["id"]), flush=True)
+    remember_pick(key, pick)
+    return True
+
+
 def bg_step(now=None):
     """Cache at most one song and return how many seconds to wait before the
     next step. The caller does the waiting, so a test can drive this."""
@@ -2773,6 +3410,10 @@ def bg_step(now=None):
         return now - f.get("at", 0) > wait
     todo = [t for t in missing if due(t)]
     _bg_set(missing=len(missing))
+    recheck = not todo
+    if recheck:
+        todo = bg_unchecked(now) if FFMPEG else []
+        todo = [t for t in todo if due(t)]
     if not todo:
         _bg_set(state="idle", current="")
         return BG_IDLE
@@ -2780,26 +3421,37 @@ def bg_step(now=None):
     key = playlist_sync.track_key(track)
     _bg_set(state="working", current=key)
     try:
-        bg_cache_one(track)
-    except RateLimited as e:
+        if recheck:
+            asked = bg_recheck_one(track)
+        else:
+            bg_cache_one(track)
+    except Exception as e:
+        if recheck and (isinstance(e, RateLimited) or _RATE_MARKS.search(str(e))
+                        or "HTTP Error 403" in str(e)):
+            e = RateLimited(str(e)[:160])
+        if not isinstance(e, RateLimited):
+            failed[key] = {"at": int(now), "error": str(e)[:160]}
+            _write_failed(failed)
+            _bg_set(current="")
+            return random.uniform(*BG_GAP)
         backoff = min(_bg.get("backoff", 0) * 2 or BG_BACKOFF[0], BG_BACKOFF[1])
         _bg_set(state="paused", current="", backoff=backoff, paused_until=now + backoff,
                 reason=str(e)[:160])
         print("[kotassium-web] cache: youtube refused (%s); pausing %d min"
               % (str(e)[:80], backoff // 60), flush=True)
         return min(backoff, 60)
-    except Exception as e:
-        failed[key] = {"at": int(now), "error": str(e)[:160]}
-        _write_failed(failed)
     else:
         if key in failed:
             failed.pop(key)
             _write_failed(failed)
         with _bg_lock:
             _bg["backoff"] = 0
-            _bg["saved"] += 1
-            _bg["missing"] = max(0, _bg["missing"] - 1)
+            if not recheck:
+                _bg["saved"] += 1
+                _bg["missing"] = max(0, _bg["missing"] - 1)
     _bg_set(current="")
+    if recheck and not asked:
+        return 5
     return random.uniform(*BG_GAP)
 
 
