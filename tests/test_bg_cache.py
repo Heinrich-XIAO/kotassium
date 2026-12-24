@@ -192,6 +192,32 @@ class BgCacheTests(unittest.TestCase):
         self.assertIn("dailymotion-x1", self.fetched)
         self.assertEqual(serve_web._bg["paused_until"], 0)
 
+    def refusing(self, other):
+        """YouTube refuses every download; `other` is what another site has."""
+        self.home()
+        asked = []
+
+        def fetch(vid):
+            asked.append(vid)
+            if vid.startswith("dailymotion-"):
+                return vid + ".mp3"
+            raise RuntimeError("Sign in to confirm you're not a bot")
+        serve_web.verify_upload = lambda vid, info: other
+        serve_web.elsewhere_candidates = lambda info: [
+            {"source": "elsewhere", "id": "dailymotion-x1", "title": "Home", "artist": "", "score": 4.0}]
+        return asked, lambda: serve_web.pick_song(self.tracks[0], fetch)
+
+    def test_a_refusal_is_not_an_excuse_for_a_lookalike(self):
+        for mix in (0.16, 0.76):
+            asked, pick = self.refusing({"match": True, "distance": 0.3, "mix": mix, "secs": 123})
+            with self.assertRaisesRegex(serve_web.RateLimited, "refusing"):
+                pick()
+            self.assertEqual(len([v for v in asked if not v.startswith("dailymotion-")]), 1)
+
+    def test_a_refusal_still_allows_the_same_recording_elsewhere(self):
+        _, pick = self.refusing({"match": True, "distance": 0.2, "mix": 0.95, "secs": 123})
+        self.assertEqual(pick()["id"], "dailymotion-x1")
+
     def test_an_old_wrong_match_is_replaced(self):
         self.home()
         open(os.path.join(self.tmp, "box.mp3"), "wb").close()

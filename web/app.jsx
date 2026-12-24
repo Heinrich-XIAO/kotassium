@@ -865,6 +865,7 @@ function App() {
         while (start.job) {
           const status = await API(`/api/job?id=${encodeURIComponent(start.job)}`);
           if (status.vid) return [{ source: 'youtube', id: status.vid, dur: 0 }];
+          if (/youtube is refusing/.test(status.error || '')) none = 'YouTube is refusing downloads right now. Try again later';
           if (/no upload matches/.test(status.error || '')) none = `No upload matches ${track.t || 'this song'}`;
           if (status.error || status.status === 'error') break;
           if (mine()) setDownload({ label: track.t || '', pct: status.pct || 0, status: status.status });

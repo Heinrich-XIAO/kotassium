@@ -1177,6 +1177,7 @@ TRACKMETA = os.path.join(STATE, "trackmeta.json")   # song -> Spotify id, explic
 MATCHED = os.path.join(STATE, "matched.json")       # song -> id last checked, and how
 _refilled = set()
 NO_MATCH = "no upload matches this recording"
+REFUSED = "youtube is refusing downloads (429), try again later"    # 429: see _RATE_MARKS
 
 def ytm_search(q):
     """Songs from YouTube Music's catalogue: the label's own recordings, with
@@ -1565,12 +1566,14 @@ def _pick_song(track, start, stop, patience):
     began, ahead = time.time(), {}
     info = song_info(track)
     cands, twin, partial = song_candidates(info)
-    best, seen, failed, last, tried = None, set(), [], "", 0
+    best, seen, failed, last, tried, refused = None, set(), [], "", 0, False
 
     def attempt(c):
         """True when the search is over."""
-        nonlocal best, last, tried
+        nonlocal best, last, tried, refused
         seen.add(c["id"])
+        if refused and c.get("source") == "youtube":
+            return False    # it refuses the address, not the video: stop asking
         try:
             name = (ahead.pop(c["id"], None) or start(c)).result()
         except Exception as e:
@@ -1579,12 +1582,14 @@ def _pick_song(track, start, stop, patience):
             # a second choice, and their errors say nothing about YouTube.
             if c.get("source") == "youtube" and any(p.search(last) for p in stop):
                 raise RuntimeError(last) from None
+            refused = refused or bool(c.get("source") == "youtube" and _RATE_MARKS.search(last))
             failed.append(c)
             return False
         tried += 1
         check = verify_upload(c["id"], info)
-        if c.get("source") == "elsewhere" and check["match"] is not True:
-            return False
+        if c.get("source") != "youtube" and (check["match"] is not True
+                                             or (check.get("mix") or 0) < 0.7):
+            return False    # covers and edits of the same song reach 0.5
         q, solid = matching.judge(c, check, info, twin)
         got = {"id": c["id"], "file": name, "score": c["score"], "q": q, "match": check["match"],
                "retry": bool(check.get("retry")), "distance": check.get("distance"),
@@ -1607,7 +1612,7 @@ def _pick_song(track, start, stop, patience):
                 return False
             if seen:
                 for n in rows[i:i + 2]:
-                    if n["id"] not in ahead and tried - before + rows.index(n) - i < limit:
+                    if n["id"] not in ahead and not refused and tried - before + rows.index(n) - i < limit:
                         ahead[n["id"]] = start(n)
             if attempt(c):
                 return True
@@ -1631,6 +1636,10 @@ def _pick_song(track, start, stop, patience):
     if not done:
         # These sites name things loosely, so a low score is no reason to skip.
         done = sweep(elsewhere_candidates(info), 5, gap=9)
+    if refused and not (best and (best["solid"] or settled())):
+        # The right upload may be one YouTube would not hand over. Neither a
+        # stand-in nor "nothing matches" would be true.
+        raise RateLimited(REFUSED)
     if not done and failed:
         # A stand-in is about to win only because a better one would not load.
         again = [c for c in failed if (not best or c["score"] > best["score"] - 2
