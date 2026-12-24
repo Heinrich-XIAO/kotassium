@@ -29,7 +29,7 @@ class BgCacheTests(unittest.TestCase):
                       ("LIB", "TRACKIDS", "BG_FAILED", "load_state", "yt_search",
                        "ng_search", "sc_search", "_bg_fetch", "jobs_active",
                        "MATCHED", "TRACKMETA", "ytm_search", "song_info", "verify_upload",
-                       "elsewhere_candidates")}
+                       "elsewhere_candidates", "FFMPEG")}
         serve_web.LIB = self.tmp
         serve_web.TRACKIDS = os.path.join(self.tmp, "webstate", "trackids.json")
         serve_web.BG_FAILED = os.path.join(self.tmp, "webstate", "cache_failed.json")
@@ -42,6 +42,7 @@ class BgCacheTests(unittest.TestCase):
         serve_web.ng_search = lambda q, t="", a="": {"results": []}
         serve_web.sc_search = lambda q: {"results": []}
         serve_web.elsewhere_candidates = lambda info: []
+        serve_web.FFMPEG = "ffmpeg"     # never run here, but without one nothing is rechecked
         serve_web.jobs_active = lambda: False
         serve_web._interactive_at[0] = 0
         serve_web._bg.update(paused_until=0, backoff=0, saved=0, reason="")
