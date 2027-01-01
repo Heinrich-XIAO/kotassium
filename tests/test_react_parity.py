@@ -383,6 +383,14 @@ class ReactParityTests(unittest.TestCase):
         # A rejected check used to leave the same message behind for ever.
         self.assertIn("setUpdateMessage('could not check for updates')", self.app)
 
+    def test_the_launch_check_never_leaves_its_message_behind(self):
+        # The poll announced every check but cleared the text only after one
+        # started by hand, so a launch check still running at the first poll
+        # left "Checking for updates…" in the corner for the whole session.
+        self.assertIn("if (updateCheckManual.current) setUpdateMessage('Checking for updates…')", self.app)
+        self.assertIn("} else setUpdateMessage('');\n    }, 700);", self.app)
+        self.assertIn("if (!st) { setUpdateState((state) => ({ ...state })); return; }", self.app)
+
     def test_window_list_positions_rows_without_resizing_spacers(self):
         # Resizing a top spacer while unmounting a flow sibling above the
         # viewport triggers a +/-56px scroll jump on every row boundary in
