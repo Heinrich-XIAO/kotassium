@@ -84,9 +84,10 @@ class StreamTests(unittest.TestCase):
         frags = []
         for n in range(count):
             body = b"".join(bytes([n + 1]) * size for size in frames)
-            size = 16 + 8 + 12 + 4 * len(frames) + 8      # moof, traf and trun headers
+            tfdt = box(b"tfdt", u32(0, 1000 * n))
+            size = 16 + 16 + 8 + 12 + 4 * len(frames) + 8     # headers up to the audio
             trun = box(b"trun", u32(0x201, len(frames), size) + u32(*frames))
-            moof = box(b"moof", box(b"traf", trun))
+            moof = box(b"moof", box(b"traf", tfdt + trun))
             self.assertEqual(len(moof) + 8, size)
             frags.append(moof + box(b"mdat", body))
         sidx = u32(0, 1, 44100, 0, 0) + bytes(2) + count.to_bytes(2, "big")
@@ -120,7 +121,7 @@ class StreamTests(unittest.TestCase):
         threading.Timer(0.3, rest).start()
         late = self.get("/api/hls/vid1/2.aac").read()           # waits for its bytes
         self.assertEqual(int.from_bytes(late[10 + late[9] - 8:10 + late[9]], "big"),
-                         round(2 * 3072 / 44100 * 90000))
+                         round(2000 / 44100 * 90000))
         self.assertEqual(self.get("/api/hls/vid1/3.aac").status, 404)
 
     def test_no_hls_for_other_files(self):

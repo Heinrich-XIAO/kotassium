@@ -443,8 +443,8 @@ def mp4_boxes(b, pos=0, end=None):
         pos += size
 
 def dash_index(head):
-    """{"adts": (object type, rate index, channels), "parts": [(offset, size,
-    seconds)]} from the first bytes of a DASH AAC file. None: they do not reach
+    """{"adts": (object type, rate index, channels), "scale": ticks per second,
+    "parts": [(offset, size, seconds)]} from the first bytes of a DASH AAC file. None: they do not reach
     the end of the index yet. {}: not such a file."""
     asc = None
     for kind, a, z in mp4_boxes(head):
@@ -471,20 +471,25 @@ def dash_index(head):
                 at, p = at + size, p + 12
             # ADTS has no room for other object types or spelled-out rates
             good = asc and 1 <= asc[0] <= 4 and asc[1] < 13 and 1 <= asc[2] <= 7 and parts
-            return {"adts": asc, "parts": parts} if good else {}
+            return {"adts": asc, "scale": scale, "parts": parts} if good else {}
         elif kind in (b"moof", b"mdat"):
             return {}
     return None
 
-def dash_to_adts(frag, adts, seconds):
+def dash_to_adts(frag, adts, scale, seconds):
     """One moof+mdat as the AAC segment HLS wants: an ID3 tag with its start
-    time, then every frame behind an ADTS header. None when it is not one."""
+    time, then every frame behind an ADTS header. The fragment's own clock
+    (tfdt) is exact; `seconds`, added up from the index, can be a frame or two
+    off and only stands in for it. None when it is not such a fragment."""
     sizes, data = [], 0
     for kind, a, z in mp4_boxes(frag):
         if kind != b"moof":
             continue
         for k, ta, tz in mp4_boxes(frag, a, z):
             for k2, b, _ in mp4_boxes(frag, ta, tz) if k == b"traf" else ():
+                if k2 == b"tfdt":
+                    wide = 8 if frag[b] else 4
+                    seconds = int.from_bytes(frag[b + 4:b + 4 + wide], "big") / scale
                 if k2 != b"trun":
                     continue
                 flags = int.from_bytes(frag[b + 1:b + 4], "big")
@@ -563,7 +568,7 @@ def hls_segment(vid, n):
     if n >= len(parts):
         return None
     frag = stream_read(vid, parts[n][0], parts[n][1])
-    return frag and dash_to_adts(frag, index["adts"], sum(p[2] for p in parts[:n]))
+    return frag and dash_to_adts(frag, index["adts"], index["scale"], sum(p[2] for p in parts[:n]))
 
 LOUDNESS = os.path.join(STATE, "loudness.json")
 _loud_slots = threading.Semaphore(2)   # apart from _fp_slots: playback waits for this

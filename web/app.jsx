@@ -1624,12 +1624,12 @@ function App() {
       stalledTicks += 1;
       if (stalledTicks < 2) return;
       stalledTicks = 0;
+      const stream = liveStream();
+      if (stream && !stream.file) return;     // still downloading: the bytes are just late
       if (softRetries < 1) {
         softRetries += 1;
         const pos = now;
-        const stream = liveStream();
-        if (stream?.file) { reopen(`/lib/${encodeURIComponent(stream.file)}`, pos); return; }
-        if (stream) return;     // still downloading: the bytes are just late
+        if (stream) { reopen(`/lib/${encodeURIComponent(stream.file)}`, pos); return; }
         const src = audio.currentSrc || audio.src;
         const resume = () => {
           audio.removeEventListener('loadedmetadata', resume);
