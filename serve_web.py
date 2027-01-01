@@ -215,6 +215,17 @@ YTDLP_INPROC = (os.environ.get("KOTASSIUM_YTDLP") == "inproc"
 # The YouTube client that answers quickest. yt-dlp's own choice also asks one
 # that needs a JavaScript puzzle solved, 6s per song; that is the second try.
 YT_FAST = "visionos"
+_visitor = [""]     # the anonymous visitor id of the newest search page
+
+def yt_lanes():
+    """yt-dlp's YouTube options to try in turn; None is its own choice. The
+    first skips the video's web page (half of a start), which YouTube only
+    lets a caller with a visitor id do."""
+    plain = {"player_client": [YT_FAST]}
+    quick = dict(plain, player_skip=["webpage", "configs", "initial_data"],
+                 skip=["hls", "dash"], visitor_data=[_visitor[0]])
+    return ([quick] if _visitor[0] else []) + [plain, plain, None]
+
 YT_AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 LINKS = os.path.join(STATE, "links.json")
 TRACKIDS = os.path.join(STATE, "trackids.json")
@@ -825,6 +836,9 @@ def yt_search(q):
         if e.code == 429:
             raise RateLimited("youtube search: HTTP 429") from None
         raise
+    m = re.search(r'"visitorData":"([A-Za-z0-9_%=-]+)"', html)
+    if m:
+        _visitor[0] = m.group(1)
     m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
     if not m:
         raise RateLimited("youtube search: no results page (bot check)")
@@ -1707,6 +1721,28 @@ def verify_upload(vid, info):
         out["mix"] = audiomatch.same_mix(clip, part, lead)
     return out
 
+def _first_queries(info):
+    t, a, album = info.get("t") or "", info.get("a") or "", info.get("album") or ""
+    return (" ".join(("%s %s %s" % (a.split(",")[0], t, album)).split()),
+            " ".join((a + " " + t).split()))
+
+def _search_ahead(track):
+    """Ask the two questions song_candidates always starts with side by side,
+    while song_info is still asking Spotify. Returns a function that waits for
+    them; _search_rows keeps the answers, and an error shows up there again."""
+    music, video = _first_queries(track)
+
+    def ask(*args):
+        try:
+            _search_rows(*args)
+        except Exception:
+            pass
+    threads = [threading.Thread(target=ask, args=args, daemon=True)
+               for args in (("ytmusic", ytm_search, music), ("youtube", yt_search, video))]
+    for th in threads:
+        th.start()
+    return lambda: [th.join() for th in threads]
+
 def song_candidates(info):
     """(ranked candidates, twin, partial). `partial`: the catalogue refused, so
     the ranking lacks its best evidence. A refusal by YouTube search itself
@@ -1734,12 +1770,13 @@ def song_candidates(info):
     def sure(rows):
         return any(matching.score(c, info) >= matching.SURE for c in rows)
 
-    cat = list(songs("%s %s %s" % (first, t, album)))
+    music, video = _first_queries(info)
+    cat = list(songs(music))
     if not sure(cat):
         cat += songs(first + " " + t)
         if first != a:      # classical, collaborations: the performer is not first
             cat += songs(a + " " + t)
-    vids = list(videos(a + " " + t, needed=not cat))
+    vids = list(videos(video, needed=not cat))
     if not sure(cat) and album and album != t:
         vids += videos("%s %s %s" % (first, t, album))
     twin = matching.has_twin(cat, info)
@@ -1828,7 +1865,9 @@ def pick_song(track, fetch, stop=(), patience=None, early=None):
 
 def _pick_song(track, start, stop, patience, early=None):
     began, ahead = time.time(), {}
+    searched = _search_ahead(track)
     info = song_info(track)
+    searched()
     cands, twin, partial = song_candidates(info)
     best, seen, failed, last, tried, refused = None, set(), [], "", 0, False
 
@@ -2225,7 +2264,7 @@ def _finish_youtube(vid, progress=None):
         progress(100.0)
     return os.path.basename(out)
 
-def _ytdl_inproc(vid, progress=None, client=None):
+def _ytdl_inproc(vid, progress=None, lane=None):
     """Download without a subprocess (Android). Returns the error, if any."""
     import yt_dlp
 
@@ -2259,8 +2298,8 @@ def _ytdl_inproc(vid, progress=None, client=None):
         "socket_timeout": 30,
         "retries": 3,
     }
-    if client:
-        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+    if lane:
+        opts["extractor_args"] = {"youtube": lane}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download(["https://www.youtube.com/watch?v=" + vid])
@@ -2341,22 +2380,25 @@ def ytdl(vid, progress=None):
     else:
         err, fetch = "", _ytdl_inproc if YTDLP_INPROC else _ytdl_proc
         # A lone 403 is common, and asking the quick client again settles most.
-        for client in (YT_FAST, YT_FAST, None):
+        # An error of the first, shortest lane says nothing about the video.
+        for lane in yt_lanes():
             if _raw_download(vid) or _HOPELESS.search(err) or _RATE_MARKS.search(err):
                 break
-            if err and client and "HTTP Error 403" not in err:
+            if err and lane and "HTTP Error 403" not in err:
                 continue
-            err = fetch(vid, progress, client) or ""
+            err = fetch(vid, progress, lane) or ""
+            if lane and "visitor_data" in lane and "429" not in err:
+                err = ""
         name = _finish_youtube(vid, progress)
     if not name:
         raise RuntimeError(err or "yt-dlp failed")
     return name
 
 # No client gets these, so the second try would only keep the listener waiting.
-_HOPELESS = re.compile(r"please sign in|private video|video unavailable|has been removed|"
+_HOPELESS = re.compile(r"please sign in|private video|video (?:is )?unavailable|has been removed|"
                        r"members-only|confirm your age", re.I)
 
-def _ytdl_proc(vid, progress=None, client=None, elsewhere=None):
+def _ytdl_proc(vid, progress=None, lane=None, elsewhere=None):
     """Download with the yt-dlp program; returns its error line, if any."""
     tmp = os.path.join(LIB, ".yt_" + vid + ".%(ext)s")
     # --ffmpeg-location: an app opened from Finder runs with PATH
@@ -2367,8 +2409,9 @@ def _ytdl_proc(vid, progress=None, client=None, elsewhere=None):
                    "--ffmpeg-location", FFMPEG, "--no-overwrites", "--newline",
                    "--progress-template", "download:KOT %(progress.downloaded_bytes)s "
                    "%(info.filesize)s %(progress._percent_str)s %(progress.tmpfilename)s", "-o", tmp]
-    if client:
-        cmd += ["--extractor-args", "youtube:player_client=" + client]
+    if lane:
+        cmd += ["--extractor-args", "youtube:" + ";".join(
+            "%s=%s" % (k, ",".join(v)) for k, v in lane.items())]
     if elsewhere:
         # Often video only. -x needs an ffprobe that can read the picture, so
         # the file is taken as it comes and _keep_audio drops the picture.

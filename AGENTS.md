@@ -242,8 +242,11 @@ exactly one of these lines as the message's last line:
   (`_remux_dash`), so Macs and iPhones get the same bytes as HLS
   (`/api/hls/<id>.m3u8`, cut into ADTS segments along the file's own `sidx`, no
   ffmpeg); there plain jumps work. A whole video (`.mp4`, for songs
-  without an audio-only format) is never streamed. `YT_FAST` names the YouTube
-  client that needs no JavaScript puzzle; yt-dlp's default is the fallback.
+  without an audio-only format) is never streamed. `yt_lanes` orders the ways
+  to ask YouTube: first `YT_FAST` (needs no JavaScript puzzle) without the web
+  page, which takes the visitor id `yt_search` saw, then with it, then yt-dlp's
+  default. `_search_ahead` asks song_candidates' first two questions while
+  `song_info` runs, so keep them in `_first_queries`.
 - The `title|artist` → track-id map is what keeps a song from being downloaded
   twice, so it lives next to the library (`webstate/trackids.json`,
   `GET`/`POST /api/trackids`) and is only mirrored into the page's

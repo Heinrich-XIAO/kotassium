@@ -181,7 +181,8 @@ class StreamTests(unittest.TestCase):
     def test_quick_client_first_then_the_default(self):
         calls, orig, errors = [], serve_web._ytdl_proc, {}
 
-        def fake(vid, progress=None, client=None, elsewhere=None):
+        def fake(vid, progress=None, lane=None, elsewhere=None):
+            client = lane and ("quick" if "visitor_data" in lane else lane["player_client"][0])
             calls.append(client)
             return errors.get(client, "ERROR: HTTP Error 500")
 
@@ -196,6 +197,41 @@ class StreamTests(unittest.TestCase):
             calls.clear()
             self.assertRaises(RuntimeError, serve_web.ytdl, "vid1")
             self.assertEqual(calls, want, err)
+        # with a visitor id a shorter lane goes first; only a 429 ends it there
+        self.addCleanup(serve_web._visitor.__setitem__, 0, serve_web._visitor[0])
+        serve_web._visitor[0] = "abc"
+        errors["visionos"] = "ERROR: This video is unavailable"
+        for err, want in (("ERROR: Sign in to confirm you're not a bot", ["quick", "visionos"]),
+                          ("ERROR: HTTP Error 429: Too Many Requests", ["quick"])):
+            errors["quick"] = err
+            calls.clear()
+            self.assertRaises(RuntimeError, serve_web.ytdl, "vid1")
+            self.assertEqual(calls, want, err)
+
+    def test_first_searches_run_side_by_side_and_are_not_repeated(self):
+        both, asked = threading.Barrier(2, timeout=3), []
+
+        def search(lane, wait=True):
+            def ask(q):
+                asked.append((lane, q))
+                if wait:
+                    both.wait()         # fails unless the other one is running too
+                return {"results": [{"id": lane, "title": "Song", "dur": 200, "source": "youtube",
+                                     "artist": "Band", "author": "Band", "kind": "song", "album": "LP"}]}
+            return ask
+        for name in ("ytm_search", "yt_search"):
+            self.addCleanup(setattr, serve_web, name, getattr(serve_web, name))
+            setattr(serve_web, name, search(name))
+        serve_web._searches.clear()
+        self.addCleanup(serve_web._searches.clear)
+        tr = {"t": "Song", "a": "Band, Other", "album": "LP", "ms": 200000}
+        serve_web._search_ahead(tr)()
+        first = [("yt_search", "Band, Other Song"), ("ytm_search", "Band Song LP")]
+        self.assertEqual(sorted(asked), first)
+        for name in ("ytm_search", "yt_search"):
+            setattr(serve_web, name, search(name, wait=False))
+        serve_web.song_candidates(tr)
+        self.assertEqual([asked.count(q) for q in first], [1, 1])
 
     @unittest.skipUnless(serve_web.FFMPEG, "ffmpeg not installed")
     def test_finished_download_becomes_an_mp3(self):
@@ -241,7 +277,7 @@ class StreamTests(unittest.TestCase):
         info = {"t": "Song", "a": "Band", "album": "LP", "ms": 200000, "explicit": None, "sid": ""}
         rows = [dict(source="youtube", kind="song", id="sure", title="Song", artist="Band",
                      album="LP", dur=200, explicit=None, score=13)]
-        for name, value in (("song_info", lambda t: info), ("song_candidates", lambda i: (rows, False, False)),
+        for name, value in (("_search_ahead", lambda t: lambda: None), ("song_info", lambda t: info), ("song_candidates", lambda i: (rows, False, False)),
                             ("verify_upload", lambda v, i: {"match": None, "secs": 200})):
             self.addCleanup(setattr, serve_web, name, getattr(serve_web, name))
             setattr(serve_web, name, value)
