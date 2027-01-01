@@ -238,8 +238,10 @@ exactly one of these lines as the message's last line:
   switches or stops. A request without `Range` must get neither a size nor
   ranges (unless `whole=1`), or WebKitGTK waits for the whole file, and it
   cannot jump in such a stream: seek with `seekTo()`, never by setting
-  `audio.currentTime`. `CAN_STREAM` is off in Safari's engine, which plays raw
-  YouTube m4a as crackle (`_remux_dash`). A whole video (`.mp4`, for songs
+  `audio.currentTime`. Safari's engine plays raw YouTube m4a as crackle
+  (`_remux_dash`), so Macs and iPhones get the same bytes as HLS
+  (`/api/hls/<id>.m3u8`, cut into ADTS segments along the file's own `sidx`, no
+  ffmpeg); there plain jumps work. A whole video (`.mp4`, for songs
   without an audio-only format) is never streamed. `YT_FAST` names the YouTube
   client that needs no JavaScript puzzle; yt-dlp's default is the fallback.
 - The `title|artist` → track-id map is what keeps a song from being downloaded

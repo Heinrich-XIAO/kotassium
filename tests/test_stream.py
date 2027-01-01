@@ -72,6 +72,63 @@ class StreamTests(unittest.TestCase):
         with self.assertRaises(http.client.IncompleteRead):
             r.read()
 
+    def dash(self, frames=(5, 300, 9), count=3):
+        """A DASH AAC file (stereo, 44.1 kHz) whose fragments hold `frames`."""
+        def box(kind, body):
+            return (len(body) + 8).to_bytes(4, "big") + kind + body
+
+        def u32(*n):
+            return b"".join(v.to_bytes(4, "big") for v in n)
+        config = bytes.fromhex("0327000100041f4015000000000000000000000005021210060102")
+        moov = box(b"moov", box(b"esds", bytes(4) + config))
+        frags = []
+        for n in range(count):
+            body = b"".join(bytes([n + 1]) * size for size in frames)
+            size = 16 + 8 + 12 + 4 * len(frames) + 8      # moof, traf and trun headers
+            trun = box(b"trun", u32(0x201, len(frames), size) + u32(*frames))
+            moof = box(b"moof", box(b"traf", trun))
+            self.assertEqual(len(moof) + 8, size)
+            frags.append(moof + box(b"mdat", body))
+        sidx = u32(0, 1, 44100, 0, 0) + bytes(2) + count.to_bytes(2, "big")
+        for f in frags:
+            sidx += u32(len(f), 1024 * len(frames), 0)
+        return box(b"ftyp", b"dash") + moov + box(b"sidx", sidx), frags
+
+    def test_apple_gets_the_running_download_as_hls(self):
+        head, frags = self.dash()
+        data = head + b"".join(frags)
+        upto = len(head) + len(frags[0])
+        with open(self.raw + ".part", "wb") as f:
+            f.write(data[:upto])
+        serve_web.stream_note("vid1", self.raw + ".part", upto, len(data))
+        text = self.get("/api/hls/vid1.m3u8").read().decode()
+        self.assertEqual(text.count("#EXTINF:0.069660,"), 3)    # all of it, already
+        self.assertIn("#EXT-X-ENDLIST", text)
+        seg = self.get("/api/hls/vid1/0.aac").read()
+        self.assertEqual(seg[:3], b"ID3")
+        adts = seg[10 + seg[9]:]
+        for size in (5, 300, 9):
+            self.assertEqual(adts[:3], b"\xff\xf1\x50")
+            self.assertEqual((adts[3] & 3) << 11 | adts[4] << 3 | adts[5] >> 5, size + 7)
+            self.assertEqual(adts[7:7 + size], b"\x01" * size)
+            adts = adts[7 + size:]
+        self.assertEqual(adts, b"")
+
+        def rest():
+            with open(self.raw + ".part", "ab") as f:
+                f.write(data[upto:])
+        threading.Timer(0.3, rest).start()
+        late = self.get("/api/hls/vid1/2.aac").read()           # waits for its bytes
+        self.assertEqual(int.from_bytes(late[10 + late[9] - 8:10 + late[9]], "big"),
+                         round(2 * 3072 / 44100 * 90000))
+        self.assertEqual(self.get("/api/hls/vid1/3.aac").status, 404)
+
+    def test_no_hls_for_other_files(self):
+        self.part(len(DATA))
+        self.finish()
+        self.assertEqual(self.get("/api/hls/vid1.m3u8").status, 404)
+        self.assertEqual(self.get("/api/hls/nope.m3u8").status, 404)
+
     def test_unknown_stream_and_bad_range(self):
         self.assertEqual(self.get("/api/stream?id=nope").status, 404)
         self.assertEqual(self.get("/api/stream?id=../etc/passwd").status, 404)

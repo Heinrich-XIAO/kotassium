@@ -56,10 +56,10 @@ const levelGain = (loud, at) => {
 // A song still downloading has not been measured: play it as a typical one,
 // then glide to its own gain so the correction is not heard as a jump.
 const GUESS_LOUD = { lufs: -10 };
-// Safari's engine plays YouTube's raw m4a as crackle (see _remux_dash in
-// serve_web.py), so Macs and iPhones wait for the finished file.
-const CAN_STREAM = !(/AppleWebKit/.test(navigator.userAgent) && /Macintosh|iPhone|iPad/.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent));
-const streamUrl = (id, whole) => `/api/stream?id=${encodeURIComponent(id)}${whole ? '&whole=1' : ''}`;
+// Safari's engine (Macs, iPhones) plays YouTube's raw m4a as crackle, so it
+// gets the same download as HLS, in which it can also jump around freely.
+const APPLE = /AppleWebKit/.test(navigator.userAgent) && /Macintosh|iPhone|iPad/.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent);
+const streamUrl = (id, whole) => APPLE ? `/api/hls/${encodeURIComponent(id)}.m3u8` : `/api/stream?id=${encodeURIComponent(id)}${whole ? '&whole=1' : ''}`;
 const loudnessCache = new Map();
 const loadLoudness = (file) => {
   const id = String(file || '').replace(/\.[^.]+$/, '');
@@ -905,11 +905,11 @@ function App() {
   const streamRef = useRef(null);
   const liveStream = useCallback(() => {
     const stream = streamRef.current;
-    return stream && stream.epoch === playbackEpoch.current && audioRef.current?.src.includes('/api/stream') ? stream : null;
+    return stream && stream.epoch === playbackEpoch.current && /\/api\/(stream|hls)/.test(audioRef.current?.src) ? stream : null;
   }, []);
   const startStream = useCallback((id, epoch) => {
     const audio = audioRef.current;
-    if (!CAN_STREAM || !audio || epoch !== playbackEpoch.current) return false;
+    if (!audio || epoch !== playbackEpoch.current) return false;
     if (streamRef.current?.epoch === epoch && streamRef.current.id === id) return true;
     streamRef.current = { id, epoch };
     loudRef.current = GUESS_LOUD; applyVolume();
@@ -941,7 +941,7 @@ function App() {
     const audio = audioRef.current;
     if (!audio?.src) return;
     const stream = liveStream();
-    if (!stream || (stream.whole && audio.readyState > 0)) { audio.currentTime = at; return; }
+    if (!stream || ((APPLE || stream.whole) && audio.readyState > 0)) { audio.currentTime = at; return; }
     stream.at = at;
     if (stream.whole) return;
     const play = !audio.paused || audio.ended;

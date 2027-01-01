@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """serve_web.py - Kotassium as a plain website for fast iteration."""
-import argparse, base64, gzip, hashlib, hmac, html, http.cookiejar, http.cookies, ipaddress, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, zlib
+import argparse, base64, gzip, hashlib, hmac, html, http.cookiejar, http.cookies, ipaddress, json, math, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
 import audiomatch
 import concurrent.futures
@@ -426,6 +426,144 @@ def byte_range(header, size):
         return max(0, size - int(m.group(2))), size - 1
     start, end = int(m.group(1)), min(int(m.group(2) or size - 1), size - 1)
     return (start, end) if start <= end else None
+
+# Apple's player hears YouTube's DASH m4a as crackle (_remux_dash), so Macs and
+# iPhones get the same download as HLS. The file opens with an index (sidx) of
+# its ~10s fragments, so the whole playlist is known at once: the length is
+# right from the start and a jump ahead only waits for that fragment. Each one
+# is sent as plain ADTS frames, which needs no ffmpeg and no re-encoding.
+def mp4_boxes(b, pos=0, end=None):
+    """(type, body start, box end) of each box in b[pos:end]."""
+    end = len(b) if end is None else end
+    while pos + 8 <= end:
+        size = int.from_bytes(b[pos:pos + 4], "big")
+        if size < 8:
+            return
+        yield b[pos + 4:pos + 8], pos + 8, pos + size
+        pos += size
+
+def dash_index(head):
+    """{"adts": (object type, rate index, channels), "parts": [(offset, size,
+    seconds)]} from the first bytes of a DASH AAC file. None: they do not reach
+    the end of the index yet. {}: not such a file."""
+    asc = None
+    for kind, a, z in mp4_boxes(head):
+        if z > len(head) and kind in (b"ftyp", b"moov", b"sidx"):
+            return None
+        if kind == b"moov":
+            i = head.find(b"esds", a, z)
+            # DecoderSpecificInfo: tag 5, a length of 1 to 4 bytes, the config
+            m = i > 0 and re.search(rb"\x05(?:\x80{0,3})[\x02-\x20](..)", head[i + 8 + 20:z], re.S)
+            if m:
+                v = int.from_bytes(m.group(1), "big")
+                asc = (v >> 11, v >> 7 & 15, v >> 3 & 15)
+        elif kind == b"sidx":
+            wide = 8 if head[a] else 4
+            scale = int.from_bytes(head[a + 8:a + 12], "big")
+            first = int.from_bytes(head[a + 12 + wide:a + 12 + 2 * wide], "big")
+            p = a + 12 + 2 * wide + 4
+            count, at, parts = int.from_bytes(head[p - 2:p], "big"), z + first, []
+            for n in range(count):
+                size, dur = (int.from_bytes(head[p + o:p + o + 4], "big") for o in (0, 4))
+                if size >> 31 or not scale:
+                    return {}
+                parts.append((at, size, dur / scale))
+                at, p = at + size, p + 12
+            # ADTS has no room for other object types or spelled-out rates
+            good = asc and 1 <= asc[0] <= 4 and asc[1] < 13 and 1 <= asc[2] <= 7 and parts
+            return {"adts": asc, "parts": parts} if good else {}
+        elif kind in (b"moof", b"mdat"):
+            return {}
+    return None
+
+def dash_to_adts(frag, adts, seconds):
+    """One moof+mdat as the AAC segment HLS wants: an ID3 tag with its start
+    time, then every frame behind an ADTS header. None when it is not one."""
+    sizes, data = [], 0
+    for kind, a, z in mp4_boxes(frag):
+        if kind != b"moof":
+            continue
+        for k, ta, tz in mp4_boxes(frag, a, z):
+            for k2, b, _ in mp4_boxes(frag, ta, tz) if k == b"traf" else ():
+                if k2 != b"trun":
+                    continue
+                flags = int.from_bytes(frag[b + 1:b + 4], "big")
+                if sizes or not flags & 1 or not flags & 0x200:
+                    return None
+                n = int.from_bytes(frag[b + 4:b + 8], "big")
+                data = a - 8 + int.from_bytes(frag[b + 8:b + 12], "big")
+                p = b + 12 + (4 if flags & 4 else 0)
+                step = 4 * bin(flags & 0xF00).count("1")
+                p += 4 if flags & 0x100 else 0
+                sizes = [int.from_bytes(frag[p + i * step:p + i * step + 4], "big") for i in range(n)]
+    if not sizes or data + sum(sizes) > len(frag):
+        return None
+    kind, rate, ch = adts
+    priv = b"com.apple.streaming.transportStreamTimestamp\0" \
+        + (round(seconds * 90000) & (1 << 33) - 1).to_bytes(8, "big")
+    out = [b"ID3\4\0\0\0\0\0", bytes([len(priv) + 10]), b"PRIV\0\0\0", bytes([len(priv)]), b"\0\0", priv]
+    for size in sizes:
+        n = size + 7
+        out.append(bytes([0xFF, 0xF1, kind - 1 << 6 | rate << 2 | ch >> 2, (ch & 3) << 6 | n >> 11,
+                          n >> 3 & 255, (n & 7) << 5 | 31, 0xFC]))
+        out.append(frag[data:data + size])
+        data += size
+    return b"".join(out)
+
+def stream_read(vid, start, size):
+    """Bytes of a running download, waiting for them. None: they never came."""
+    last, seen = time.time(), -1
+    while True:
+        e = stream_get(vid)
+        fh = stream_open(e) if e else None
+        if not fh:
+            return None
+        with fh:
+            have = os.fstat(fh.fileno()).st_size
+            if have >= start + size:
+                fh.seek(start)
+                data = fh.read(size)
+                stream_update(vid, used=time.time())
+                return data
+        if have != seen:
+            last, seen = time.time(), have
+        if e["complete"] or e["failed"] or time.time() - last > STREAM_STALL:
+            return None
+        time.sleep(0.05)
+
+def hls_index(vid):
+    e = stream_get(vid)
+    if not e:
+        return {}
+    total, known = e.get("hls") or (0, None)
+    if total != e["total"]:         # not read yet, or a retry fetched another file
+        index, size = None, 256
+        while index is None and size <= 1 << 20:
+            head = stream_read(vid, 0, min(size, e["total"]))
+            if head is None:
+                return {}
+            index, size = dash_index(head), size + 256
+        known = index or {}
+        stream_update(vid, hls=(e["total"], known))
+    return known
+
+def hls_playlist(vid):
+    parts = hls_index(vid).get("parts")
+    if not parts:
+        return None
+    rows = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-TARGETDURATION:%d" % math.ceil(max(p[2] for p in parts))]
+    for n, p in enumerate(parts):
+        rows += ["#EXTINF:%.6f," % p[2], "%s/%d.aac" % (vid, n)]
+    return "\n".join(rows + ["#EXT-X-ENDLIST", ""]).encode()
+
+def hls_segment(vid, n):
+    index = hls_index(vid)
+    parts = index.get("parts") or []
+    if n >= len(parts):
+        return None
+    frag = stream_read(vid, parts[n][0], parts[n][1])
+    return frag and dash_to_adts(frag, index["adts"], sum(p[2] for p in parts[:n]))
 
 LOUDNESS = os.path.join(STATE, "loudness.json")
 _loud_slots = threading.Semaphore(2)   # apart from _fp_slots: playback waits for this
@@ -3396,6 +3534,14 @@ class H(BaseHTTPRequestHandler):
                 q = urllib.parse.parse_qs(parts.query)
                 vid = (q.get("id") or [""])[0]
                 return self._stream(re.sub(r"[^A-Za-z0-9_-]", "", vid), "whole" in q)
+            hls = re.match(r"/api/hls/([A-Za-z0-9_-]+)(?:\.m3u8|/(\d{1,5})\.aac)$", parts.path)
+            if hls:
+                vid, n = hls.groups()
+                body = hls_playlist(vid) if n is None else hls_segment(vid, int(n))
+                if not body:
+                    return self._send(404, "text/plain", b"no such stream")
+                return self._send(200, "application/vnd.apple.mpegurl" if n is None else "audio/aac",
+                                  body, {"Cache-Control": "no-store"})
             code, ctype, body, extra, _ = handle(parts.path, parts.query, self.headers)
             self._send(code, ctype, body, extra)
         except Exception:
