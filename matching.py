@@ -95,6 +95,15 @@ def has_twin(cands, tr):
                and coverage(artist, words(c.get("artist"))) > 0 for c in cands)
 
 
+def trusted(c, tr):
+    """Near-certain from the catalogue alone: the label's own entry for this
+    title, artist and album, at the right length and with the right explicit
+    flag. Good enough to play while the audio is still being checked."""
+    return bool(c.get("kind") == "song" and c.get("source") == "youtube" and c["score"] >= SURE
+                and tr.get("ms") and c.get("dur") and abs(c["dur"] - tr["ms"] / 1000.0) <= 3
+                and (not isinstance(tr.get("explicit"), bool) or c.get("explicit") == tr["explicit"]))
+
+
 def judge(c, check, tr, twin):
     """(quality, solid) of a downloaded candidate. Solid = stop looking: the
     waveform is the preview's own mix, the length fits, and nothing suggests

@@ -212,6 +212,9 @@ YTDLP_INPROC = (os.environ.get("KOTASSIUM_YTDLP") == "inproc"
 # m4a first: Android keeps the container as-is, and an HTTPS filtering proxy
 # that inspects media can verify MP4 audio but answers 403 to yt-dlp's
 # default WebM/Opus pick.
+# The YouTube client that answers quickest. yt-dlp's own choice also asks one
+# that needs a JavaScript puzzle solved, 6s per song; that is the second try.
+YT_FAST = "visionos"
 YT_AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio/best"
 LINKS = os.path.join(STATE, "links.json")
 TRACKIDS = os.path.join(STATE, "trackids.json")
@@ -336,12 +339,93 @@ def job_start_ytdl(vid):
             f = ytdl(vid, lambda p: job_update(jid, pct=round(p, 1)))
             job_update(jid, status="done", pct=100.0, file=f)
         except Exception as e:
+            stream_update(vid, failed=True)
             job_update(jid, status="error", error=str(e)[:200])
         finally:
             _job_hook_fire()
 
     threading.Thread(target=work, daemon=True).start()
     return jid
+
+# ------------------------------------------------------------------ streaming
+# A song plays while it downloads. yt-dlp writes the upload's own container to
+# .yt_<id>.<ext>; /api/stream hands those bytes out as they arrive, under the
+# full size YouTube announced, so the page can seek and knows the length. The
+# mp3 for the library is made from that file afterwards. A player keeps asking
+# for byte ranges of the file it started with, so the raw file outlives the
+# conversion and goes once nobody has read it for STREAM_KEEP seconds.
+STREAM_KEEP = 1800
+STREAM_STALL = 60      # seconds without a new byte before a reader gives up
+_streams = {}          # id -> {path, total, complete, failed, used}
+_streams_lock = threading.Lock()
+
+def stream_update(vid, **kw):
+    with _streams_lock:
+        if "path" in kw:
+            _streams.setdefault(vid, {"path": "", "total": 0, "complete": False,
+                                      "failed": False, "used": time.time()})
+        if vid in _streams:
+            _streams[vid].update(kw)
+
+def stream_get(vid):
+    with _streams_lock:
+        e = _streams.get(vid)
+        return dict(e) if e else None
+
+def stream_note(vid, tmpfile, got, total):
+    """Called while yt-dlp downloads. Without an exact size there is nothing
+    to promise the player, so the song waits for the whole file instead."""
+    if os.path.isabs(tmpfile or "") and got and total and ".mp4" not in tmpfile[-10:]:    # the last report says "NA"
+        path = tmpfile[:-len(".part")] if tmpfile.endswith(".part") else tmpfile
+        stream_update(vid, path=path, total=int(total), failed=False)
+
+def stream_open(e):
+    for p in (e["path"] + ".part", e["path"]):     # yt-dlp renames when done
+        try:
+            return open(p, "rb")
+        except FileNotFoundError:
+            pass
+    return None
+
+def stream_retire(vid):
+    """Delete the raw file once it has been left alone for a while."""
+    e = stream_get(vid)
+    if not e:
+        return
+    left = e["used"] + STREAM_KEEP - time.time()
+    if left <= 0:
+        with _streams_lock:
+            _streams.pop(vid, None)
+        try:
+            os.remove(e["path"])
+        except OSError:
+            pass
+        return
+    t = threading.Timer(left + 1, stream_retire, [vid])
+    t.daemon = True
+    t.start()
+
+def sweep_raw():
+    """Raw files a closed server never got to delete. Another server may share
+    the library, so only ones nobody can still be using."""
+    for f in os.listdir(LIB):
+        if f.startswith((".yt_", ".conv_")):
+            p = os.path.join(LIB, f)
+            try:
+                if time.time() - os.path.getmtime(p) > 86400:
+                    os.remove(p)
+            except OSError:
+                pass
+
+def byte_range(header, size):
+    """(start, end) inclusive, or None when it lies outside the file."""
+    m = re.match(r"bytes=(\d*)-(\d*)$", (header or "").strip())
+    if not m or not (m.group(1) or m.group(2)):
+        return 0, size - 1
+    if not m.group(1):
+        return max(0, size - int(m.group(2))), size - 1
+    start, end = int(m.group(1)), min(int(m.group(2) or size - 1), size - 1)
+    return (start, end) if start <= end else None
 
 LOUDNESS = os.path.join(STATE, "loudness.json")
 _loud_slots = threading.Semaphore(2)   # apart from _fp_slots: playback waits for this
@@ -1566,12 +1650,14 @@ def _drop_rejects(mine, keep):
                 except OSError:
                     pass
 
-def pick_song(track, fetch, stop=(), patience=None):
+def pick_song(track, fetch, stop=(), patience=None, early=None):
     """Choose, download and check an upload. Returns {id, file, sure}; `sure`
     is False when something passing got in the way or nothing matched, so the
     background cache looks again later. An error from `fetch` that matches
     `stop` ends the search instead of settling for a worse upload. With
-    `patience`, a doubtful match is accepted after that many seconds."""
+    `patience`, a doubtful match is accepted after that many seconds. `early`
+    hears the id of a near-certain upload before it is downloaded and checked,
+    so that it can play meanwhile."""
     mine, keep = set(), None
 
     def get(c):
@@ -1586,7 +1672,7 @@ def pick_song(track, fetch, stop=(), patience=None):
     # the favourite has failed: most songs need just the one.
     ex = concurrent.futures.ThreadPoolExecutor(2)
     try:
-        pick = _pick_song(track, lambda c: ex.submit(get, c), stop, patience)
+        pick = _pick_song(track, lambda c: ex.submit(get, c), stop, patience, early)
         keep = pick["id"]
         with _lock:     # remember_pick saves it a moment from now
             _held[keep] = _held.get(keep, 0) + 1
@@ -1597,7 +1683,7 @@ def pick_song(track, fetch, stop=(), patience=None):
             _drop_rejects(mine, keep)
         threading.Thread(target=tidy, daemon=True).start()
 
-def _pick_song(track, start, stop, patience):
+def _pick_song(track, start, stop, patience, early=None):
     began, ahead = time.time(), {}
     info = song_info(track)
     cands, twin, partial = song_candidates(info)
@@ -1609,6 +1695,8 @@ def _pick_song(track, start, stop, patience):
         seen.add(c["id"])
         if refused and c.get("source") == "youtube":
             return False    # it refuses the address, not the video: stop asking
+        if early and not best and matching.trusted(c, info):
+            early(c["id"])
         try:
             name = (ahead.pop(c["id"], None) or start(c)).result()
         except Exception as e:
@@ -1719,13 +1807,15 @@ def job_start_pick(track):
                 return ytdl(vid, lambda p: job_update(jid, pct=round(p, 1)))
             except Exception as e:
                 if n == 2 or not _PASSING_MARKS.search(str(e)):
+                    stream_update(vid, failed=True)
                     raise
                 time.sleep(2 * (n + 1))
 
     def work():
         try:
             job_update(jid, status="running")
-            pick = pick_song(track, fetch, patience=90)     # someone is waiting
+            pick = pick_song(track, fetch, patience=90,     # someone is waiting
+                             early=lambda vid: job_update(jid, early=vid))
             remember_pick(key, pick)
             job_update(jid, status="done", pct=100.0, file=pick["file"], vid=pick["id"])
         except Exception as e:
@@ -1948,18 +2038,60 @@ def _keep_audio(vid):
                     if os.path.exists(p):
                         os.remove(p)
 
-def _ytdl_inproc(vid, progress=None):
-    """Download without a subprocess (Android).
+def _raw_download(vid):
+    """yt-dlp's finished .yt_<id>.<ext>, or None."""
+    for f in sorted(os.listdir(LIB)):
+        if f.startswith(".yt_" + vid + ".") and audio_ext(f) in AUDIO_EXTS + (".mp4",):
+            return os.path.join(LIB, f)
+    return None
 
-    ffmpeg is optional here: with it the track becomes mp3 like on desktop,
-    without it yt-dlp's own audio container (usually m4a) is kept. The page
-    plays either one.
-    """
+def _finish_youtube(vid, progress=None):
+    """Put a finished YouTube download in the library: an mp3 with ffmpeg,
+    the file as it came without (Android). A player may still be reading the
+    raw file, so it is converted into a new one and deleted later."""
+    raw = _raw_download(vid)
+    if not raw:
+        return None
+    audio = audio_ext(raw) in AUDIO_EXTS    # else a whole video: no good to stream
+    if audio:
+        stream_update(vid, path=raw, total=os.path.getsize(raw), complete=True, failed=False)
+    if not FFMPEG or audio_ext(raw) == ".mp3":
+        out = os.path.join(LIB, vid + audio_ext(raw).replace(".mp4", ".m4a"))
+        os.replace(raw, out)
+        if audio:
+            stream_update(vid, path=out)
+    else:
+        out, tmp = os.path.join(LIB, vid + ".mp3"), os.path.join(LIB, ".conv_" + vid + ".mp3")
+        try:
+            code = run_proc([FFMPEG, "-y", "-v", "error", "-nostdin", "-i", raw, "-map", "0:a:0",
+                             "-vn", "-b:a", "128k", tmp], timeout=900,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if code or not os.path.exists(tmp):
+                os.remove(raw)      # broken: a retry must fetch it again
+                raise RuntimeError("could not convert the download to mp3")
+            os.replace(tmp, out)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        if audio:
+            stream_retire(vid)
+        else:
+            os.remove(raw)
+    _make_preview(out, vid)
+    if progress:
+        progress(100.0)
+    return os.path.basename(out)
+
+def _ytdl_inproc(vid, progress=None, client=None):
+    """Download without a subprocess (Android). Returns the error, if any."""
     import yt_dlp
 
     last = [0.0]
 
     def hook(d):
+        if d.get("status") == "downloading":
+            stream_note(vid, d.get("tmpfilename"), d.get("downloaded_bytes"),
+                        (d.get("info_dict") or {}).get("filesize"))
         if not progress:
             return
         if d.get("status") == "downloading":
@@ -1974,6 +2106,7 @@ def _ytdl_inproc(vid, progress=None):
     opts = {
         "outtmpl": os.path.join(LIB, ".yt_" + vid + ".%(ext)s"),
         "format": YT_AUDIO_FORMAT,
+        "fixup": "never",       # rewriting the file would pull it from under a player
         "noplaylist": True,
         "nooverwrites": True,
         "quiet": True,
@@ -1983,16 +2116,14 @@ def _ytdl_inproc(vid, progress=None):
         "socket_timeout": 30,
         "retries": 3,
     }
-    if FFMPEG:
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
-                                   "preferredcodec": "mp3",
-                                   "preferredquality": "128"}]
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download(["https://www.youtube.com/watch?v=" + vid])
-    name = _take_download(vid, progress)
-    if not name:
-        raise RuntimeError("yt-dlp failed")
-    return name
+    if client:
+        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download(["https://www.youtube.com/watch?v=" + vid])
+    except yt_dlp.utils.DownloadError as e:
+        return str(e)
+    return ""
 
 _MACOS_CA_LOCK = threading.Lock()
 _MACOS_CA_PATH = None
@@ -2056,18 +2187,45 @@ def ytdl(vid, progress=None):
     if YTDLP_INPROC:
         if elsewhere:
             raise RuntimeError("this upload needs ffmpeg")
-        return _ytdl_inproc(vid, progress)
-    if not YTDLP:
+    elif not YTDLP:
         raise RuntimeError("yt-dlp not found")
-    if not FFMPEG:
+    elif not FFMPEG:
         raise RuntimeError("ffmpeg not found - needed to convert downloads to mp3")
+    if elsewhere:
+        err = _ytdl_proc(vid, progress, elsewhere=elsewhere)
+        _keep_audio(vid)
+        name = _take_download(vid, progress)
+    else:
+        err, fetch = "", _ytdl_inproc if YTDLP_INPROC else _ytdl_proc
+        # A lone 403 is common, and asking the quick client again settles most.
+        for client in (YT_FAST, YT_FAST, None):
+            if _raw_download(vid) or _HOPELESS.search(err) or _RATE_MARKS.search(err):
+                break
+            if err and client and "HTTP Error 403" not in err:
+                continue
+            err = fetch(vid, progress, client) or ""
+        name = _finish_youtube(vid, progress)
+    if not name:
+        raise RuntimeError(err or "yt-dlp failed")
+    return name
+
+# No client gets these, so the second try would only keep the listener waiting.
+_HOPELESS = re.compile(r"please sign in|private video|video unavailable|has been removed|"
+                       r"members-only|confirm your age", re.I)
+
+def _ytdl_proc(vid, progress=None, client=None, elsewhere=None):
+    """Download with the yt-dlp program; returns its error line, if any."""
     tmp = os.path.join(LIB, ".yt_" + vid + ".%(ext)s")
     # --ffmpeg-location: an app opened from Finder runs with PATH
     # /usr/bin:/bin:/usr/sbin:/sbin, so yt-dlp could not find the Homebrew
-    # ffmpeg that which() located, the mp3 conversion failed and the source
-    # .m4a was kept instead.
-    cmd = YTDLP + ["-f", YT_AUDIO_FORMAT, "-x", "--audio-format", "mp3", "--audio-quality", "128K",
-                   "--ffmpeg-location", FFMPEG, "--no-overwrites", "--newline", "-o", tmp]
+    # ffmpeg that which() located. --fixup never: the song may be playing from
+    # this very file; _finish_youtube makes the mp3.
+    cmd = YTDLP + ["-f", YT_AUDIO_FORMAT, "--fixup", "never", "--no-playlist",
+                   "--ffmpeg-location", FFMPEG, "--no-overwrites", "--newline",
+                   "--progress-template", "download:KOT %(progress.downloaded_bytes)s "
+                   "%(info.filesize)s %(progress._percent_str)s %(progress.tmpfilename)s", "-o", tmp]
+    if client:
+        cmd += ["--extractor-args", "youtube:player_client=" + client]
     if elsewhere:
         # Often video only. -x needs an ffprobe that can read the picture, so
         # the file is taken as it comes and _keep_audio drops the picture.
@@ -2098,7 +2256,13 @@ def ytdl(vid, progress=None):
         for line in p.stdout:
             if "ERROR:" in line:
                 last_err = line.strip()
-            if progress:
+            m = re.match(r"KOT (\d+) (\S+)\s+(?:([\d.]+)%|\S+) (.+)", line)
+            if m:
+                if m.group(2).isdigit():
+                    stream_note(vid, m.group(4).strip(), int(m.group(1)), int(m.group(2)))
+                if progress and m.group(3):
+                    progress(min(99.0, float(m.group(3))))
+            elif progress:
                 m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
                 if m:
                     progress(float(m.group(1)))
@@ -2107,12 +2271,7 @@ def ytdl(vid, progress=None):
         watchdog.cancel()
         with _procs_lock:
             _procs.discard(p)
-    if elsewhere:
-        _keep_audio(vid)
-    name = _take_download(vid, progress)
-    if not name:
-        raise RuntimeError(last_err or "yt-dlp failed")
-    return name
+    return last_err
 
 _covers_cache = {"key": None, "map": {}, "files": {}}
 
@@ -2984,6 +3143,10 @@ def handle(path, params, hdr):
         j = job_get(one("id"))
         if not j:
             return 200, "application/json", b'{"error":"not_found"}', None, False
+        # the id /api/stream can already play while this job goes on
+        sid = j.get("early") or j["label"]
+        e = stream_get(sid)
+        j["stream"] = sid if e and not e["failed"] else None
         return 200, "application/json", json.dumps(j).encode(), None, False
     if path == "/api/nowplaying":
         return 200, "application/json", json.dumps(get_now()).encode(), None, False
@@ -3117,6 +3280,58 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _stream(self, vid, whole=False):
+        """Send a download that may still be running, as fast as it arrives."""
+        e = stream_get(vid)
+        while whole and e and not e["complete"] and not e["failed"] \
+                and time.time() - e["used"] < STREAM_STALL:
+            time.sleep(0.05)        # a seek: every byte has to be here first
+            e = stream_get(vid)
+        fh = stream_open(e) if e else None
+        if not fh:
+            return self._send(404, "text/plain", b"no such stream")
+        with fh:
+            size = e["total"]
+            want = byte_range(self.headers.get("Range"), size)
+            if not want:
+                return self._send(416, "text/plain", b"", {"Content-Range": "bytes */%d" % size})
+            pos, end = want
+            self._code = 206 if self.headers.get("Range") else 200
+            self.send_response(self._code)
+            self.send_header("Content-Type", AUDIO_TYPES.get(audio_ext(e["path"]), "audio/mp4"))
+            # WebKitGTK opens without a Range and, once it knows the size,
+            # reads the tail of the file before playing a note - which for a
+            # running download means waiting for all of it. Tell it neither
+            # the size nor that ranges work, and it plays front to back; to
+            # seek, the page reopens the finished file with whole=1. Chrome
+            # and Safari ask for a range at once and only ever read forward.
+            plain = self._code == 200 and not (whole and e["complete"])
+            self.send_header("Accept-Ranges", "none" if plain else "bytes")
+            self.send_header("Cache-Control", "no-store")
+            if not plain:
+                self.send_header("Content-Length", str(end - pos + 1))
+            if self._code == 206:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (pos, end, size))
+            self.close_connection = True
+            fh.seek(pos)
+            last = time.time()
+            try:
+                self.end_headers()
+                while pos <= end:
+                    e = stream_get(vid) or {"failed": True, "complete": True}
+                    data = fh.read(min(65536, end - pos + 1))
+                    if data:
+                        self.wfile.write(data)
+                        pos += len(data)
+                        last = time.time()
+                        stream_update(vid, used=last)
+                    elif e["complete"] or e["failed"] or time.time() - last > STREAM_STALL:
+                        break
+                    else:
+                        time.sleep(0.05)
+            except OSError:
+                pass        # the player went away: a seek or another song
+
     def _authed(self):
         if not AUTH:
             return True
@@ -3177,6 +3392,10 @@ class H(BaseHTTPRequestHandler):
             if bad:
                 return self._send(403, "text/plain", bad.encode())
             parts = urllib.parse.urlsplit(self.path)
+            if parts.path == "/api/stream":
+                q = urllib.parse.parse_qs(parts.query)
+                vid = (q.get("id") or [""])[0]
+                return self._stream(re.sub(r"[^A-Za-z0-9_-]", "", vid), "whole" in q)
             code, ctype, body, extra, _ = handle(parts.path, parts.query, self.headers)
             self._send(code, ctype, body, extra)
         except Exception:
@@ -3520,6 +3739,7 @@ def make_server(host="0.0.0.0", port=PORT):
     srv = ThreadingHTTPServer((host, port), H)
     warm_ytdlp()
     repair_dash_library()
+    sweep_raw()
     return srv
 
 def warm_ytdlp():

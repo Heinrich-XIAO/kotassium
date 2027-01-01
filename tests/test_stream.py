@@ -1,0 +1,205 @@
+"""Songs play while they download: /api/stream serves a file that is still
+being written, and a near-certain pick is announced before it is checked."""
+import http.client
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import serve_web
+import matching
+
+DATA = bytes(range(256)) * 1000
+
+
+class StreamTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.lib, serve_web.LIB = serve_web.LIB, self.dir
+        self.srv = serve_web.make_server("127.0.0.1", 0)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.raw = os.path.join(self.dir, ".yt_vid1.m4a")
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        serve_web.LIB = self.lib
+        serve_web._streams.clear()
+        shutil.rmtree(self.dir)
+
+    def get(self, path="/api/stream?id=vid1", rng=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=5)
+        c.request("GET", path, headers={"Range": rng} if rng else {})
+        self.addCleanup(c.close)
+        return c.getresponse()
+
+    def part(self, n):
+        with open(self.raw + ".part", "wb") as f:
+            f.write(DATA[:n])
+        serve_web.stream_note("vid1", self.raw + ".part", n, len(DATA))
+
+    def finish(self):
+        with open(self.raw + ".part", "ab") as f:
+            f.write(DATA[os.path.getsize(self.raw + ".part"):])
+        os.replace(self.raw + ".part", self.raw)
+        serve_web.stream_update("vid1", complete=True)
+
+    def test_bytes_arrive_before_the_download_ends(self):
+        self.part(5000)
+        r = self.get(rng="bytes=0-")
+        self.assertEqual(r.status, 206)
+        self.assertEqual(r.getheader("Content-Range"), "bytes 0-%d/%d" % (len(DATA) - 1, len(DATA)))
+        self.assertEqual(r.read(5000), DATA[:5000])
+        self.finish()
+        self.assertEqual(r.read(), DATA[5000:])
+
+    def test_seek_past_the_downloaded_part_waits_for_it(self):
+        self.part(5000)
+        threading.Timer(0.3, self.finish).start()
+        r = self.get(rng="bytes=200000-200099")
+        self.assertEqual(r.read(), DATA[200000:200100])
+
+    def test_failed_download_ends_the_stream(self):
+        self.part(5000)
+        r = self.get(rng="bytes=0-")
+        threading.Timer(0.2, serve_web.stream_update, ["vid1"], {"failed": True}).start()
+        with self.assertRaises(http.client.IncompleteRead):
+            r.read()
+
+    def test_unknown_stream_and_bad_range(self):
+        self.assertEqual(self.get("/api/stream?id=nope").status, 404)
+        self.assertEqual(self.get("/api/stream?id=../etc/passwd").status, 404)
+        self.part(10)
+        self.assertEqual(self.get(rng="bytes=999999999-").status, 416)
+
+    def test_running_download_opened_without_a_range_plays_front_to_back(self):
+        # WebKitGTK: given a size or ranges it waits for the whole file
+        self.part(5000)
+        r = self.get()
+        self.assertEqual((r.status, r.getheader("Accept-Ranges"), r.getheader("Content-Length")),
+                         (200, "none", None))
+        self.finish()
+        self.assertEqual(r.read(), DATA)
+        r = self.get("/api/stream?id=vid1&whole=1")       # the page does this to seek
+        self.assertEqual((r.getheader("Accept-Ranges"), r.getheader("Content-Length")),
+                         ("bytes", str(len(DATA))))
+
+    def test_last_progress_report_keeps_the_path(self):
+        self.part(5000)
+        serve_web.stream_note("vid1", "NA", len(DATA), len(DATA))
+        self.assertEqual(serve_web.stream_get("vid1")["path"], self.raw)
+
+    def job(self, jid, until):
+        end, j = time.time() + 5, {}
+        while not until(j) and time.time() < end:
+            time.sleep(0.02)
+            j = json.loads(self.get("/api/job?id=" + jid).read())
+        return j
+
+    def test_job_says_when_the_song_can_play(self):
+        release, orig = threading.Event(), serve_web.ytdl
+
+        def fake(vid, progress=None):
+            self.part(5)
+            release.wait(5)
+            return vid + ".mp3"
+
+        serve_web.ytdl = fake
+        try:
+            jid = json.loads(self.get("/api/ytdl?id=vid1").read())["job"]
+            j = self.job(jid, lambda j: j.get("stream"))
+            self.assertEqual((j["status"], j["stream"]), ("running", "vid1"))
+        finally:
+            release.set()
+            serve_web.ytdl = orig
+        self.job(jid, lambda j: j.get("status") == "done")
+
+    def test_quick_client_first_then_the_default(self):
+        calls, orig, errors = [], serve_web._ytdl_proc, {}
+
+        def fake(vid, progress=None, client=None, elsewhere=None):
+            calls.append(client)
+            return errors.get(client, "ERROR: HTTP Error 500")
+
+        for name, value in (("_ytdl_proc", fake), ("YTDLP_INPROC", False), ("YTDLP", ["x"]), ("FFMPEG", "x")):
+            self.addCleanup(setattr, serve_web, name, getattr(serve_web, name))
+            setattr(serve_web, name, value)
+        for err, want in (("ERROR: Requested format is not available", ["visionos", None]),
+                          ("ERROR: HTTP Error 403: Forbidden", ["visionos", "visionos", None]),
+                          ("ERROR: Please sign in. Use --cookies", ["visionos"]),
+                          ("ERROR: HTTP Error 429: Too Many Requests", ["visionos"])):
+            errors["visionos"] = err
+            calls.clear()
+            self.assertRaises(RuntimeError, serve_web.ytdl, "vid1")
+            self.assertEqual(calls, want, err)
+
+    @unittest.skipUnless(serve_web.FFMPEG, "ffmpeg not installed")
+    def test_finished_download_becomes_an_mp3(self):
+        serve_web.run_proc([serve_web.FFMPEG, "-v", "error", "-f", "lavfi", "-i",
+                            "sine=duration=6", self.raw], 30)
+        saved, serve_web.YTDLP = serve_web.YTDLP, ["unused"]
+        self.addCleanup(setattr, serve_web, "YTDLP", saved)
+        self.assertEqual(serve_web.ytdl("vid1"), "vid1.mp3")
+        self.assertTrue(os.path.exists(self.raw))      # a player may be on it
+        self.assertEqual(self.get().status, 200)
+
+    def test_only_a_near_certain_upload_plays_before_it_is_checked(self):
+        tr = {"t": "Song", "a": "Band", "album": "LP", "ms": 200000, "explicit": False}
+        c = {"source": "youtube", "kind": "song", "score": 13, "dur": 201, "explicit": False}
+        self.assertTrue(matching.trusted(c, tr))
+        for bad in ({"kind": "video"}, {"score": 9}, {"dur": 208}, {"explicit": True}, {"source": "soundcloud"}):
+            self.assertFalse(matching.trusted(dict(c, **bad), tr), bad)
+
+    def test_ranges(self):
+        for h, want in (("", (0, 99)), ("bytes=0-1", (0, 1)), ("bytes=50-", (50, 99)),
+                        ("bytes=-10", (90, 99)), ("bytes=90-500", (90, 99)), ("bytes=100-", None)):
+            self.assertEqual(serve_web.byte_range(h, 100), want, h)
+
+    def test_raw_file_goes_once_idle_but_not_before(self):
+        self.part(5)
+        self.finish()
+        serve_web.stream_retire("vid1")
+        self.assertTrue(os.path.exists(self.raw))
+        serve_web.stream_update("vid1", used=time.time() - serve_web.STREAM_KEEP - 1)
+        serve_web.stream_retire("vid1")
+        self.assertFalse(os.path.exists(self.raw))
+        self.assertIsNone(serve_web.stream_get("vid1"))
+
+    def test_sweep_leaves_recent_files(self):
+        old, new = os.path.join(self.dir, ".yt_old.m4a"), os.path.join(self.dir, ".yt_new.m4a")
+        for p in (old, new):
+            open(p, "w").close()
+        os.utime(old, (1, 1))
+        serve_web.sweep_raw()
+        self.assertEqual((os.path.exists(old), os.path.exists(new)), (False, True))
+
+    def test_pick_announces_the_sure_upload_before_downloading_it(self):
+        info = {"t": "Song", "a": "Band", "album": "LP", "ms": 200000, "explicit": None, "sid": ""}
+        rows = [dict(source="youtube", kind="song", id="sure", title="Song", artist="Band",
+                     album="LP", dur=200, explicit=None, score=13)]
+        for name, value in (("song_info", lambda t: info), ("song_candidates", lambda i: (rows, False, False)),
+                            ("verify_upload", lambda v, i: {"match": None, "secs": 200})):
+            self.addCleanup(setattr, serve_web, name, getattr(serve_web, name))
+            setattr(serve_web, name, value)
+        heard = []
+
+        def fetch(vid):
+            heard.append("fetch " + vid)
+            return vid + ".mp3"
+
+        serve_web.pick_song(info, fetch, early=lambda v: heard.append("early " + v))
+        self.assertEqual(heard, ["early sure", "fetch sure"])
+        rows[0]["score"] = 9
+        heard.clear()
+        serve_web.pick_song(info, fetch, early=lambda v: heard.append("early " + v))
+        self.assertEqual(heard, ["fetch sure"])
+
+
+if __name__ == "__main__":
+    unittest.main()

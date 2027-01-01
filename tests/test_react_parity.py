@@ -30,7 +30,7 @@ class ReactParityTests(unittest.TestCase):
         self.assertNotIn("currentTime", previous)
         self.assertIn("if(REPEAT===2){playIdx(QI);return}", self.original)
         self.assertIn("if (repeat === 2) { playIndex(currentIndex); return; }", self.app)
-        self.assertIn("if (repeat === 2) { audio.currentTime = 0; audio.play(); return; }", self.app)
+        self.assertIn("if (repeat === 2) { seekTo(0); audio.play().catch(() => {}); return; }", self.app)
 
     def test_mute_and_volume_match_legacy_threshold_and_storage(self):
         self.assertIn("function muteVol(){AU.muted=!AU.muted", self.original)
@@ -338,7 +338,7 @@ class ReactParityTests(unittest.TestCase):
         # on a home-page card showed "Could not open playlist" over a playlist
         # that had already opened, and never started the queue.
         self.assertNotIn("toast('Could not open playlist')", self.app)
-        self.assertIn('job.then((value) => value !== false, () => false)', self.app)
+        self.assertIn('?.then(forget, () => forget(false))', self.app)
         self.assertIn("startQueueRef.current(tracks, item.name || 'Playlist', index)", self.app)
 
     def test_sidebar_add_icon_and_collapsed_pill_are_centred(self):

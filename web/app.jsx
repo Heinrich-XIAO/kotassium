@@ -53,6 +53,13 @@ const levelGain = (loud, at) => {
   }
   return Math.pow(10, db / 20);
 };
+// A song still downloading has not been measured: play it as a typical one,
+// then glide to its own gain so the correction is not heard as a jump.
+const GUESS_LOUD = { lufs: -10 };
+// Safari's engine plays YouTube's raw m4a as crackle (see _remux_dash in
+// serve_web.py), so Macs and iPhones wait for the finished file.
+const CAN_STREAM = !(/AppleWebKit/.test(navigator.userAgent) && /Macintosh|iPhone|iPad/.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent));
+const streamUrl = (id, whole) => `/api/stream?id=${encodeURIComponent(id)}${whole ? '&whole=1' : ''}`;
 const loudnessCache = new Map();
 const loadLoudness = (file) => {
   const id = String(file || '').replace(/\.[^.]+$/, '');
@@ -443,7 +450,7 @@ const onActivate = (fn) => (event) => {
   fn();
 };
 
-function SeekBar({ audioRef, duration, handlers, full, decor }) {
+function SeekBar({ audioRef, duration, seekTo, handlers, full, decor }) {
   const [pos, setPos] = useState(0);
   useEffect(() => {
     const audio = audioRef.current;
@@ -465,9 +472,9 @@ function SeekBar({ audioRef, duration, handlers, full, decor }) {
   return <div className={full ? 'fs-seek' : ''} id={full ? 'fsSeek' : 'prow'}><span className="ptime" id={full ? 'fsCur' : 'curt'}>{secs(pos)}</span><div className={full ? 'fs-progress' : ''} id={full ? 'fsProg' : 'prog'} {...(decor ? { 'aria-hidden': true } : handlers)} role={decor ? undefined : 'slider'} tabIndex={duration && !decor ? 0 : -1} aria-label="Seek" aria-valuemin={0} aria-valuemax={Math.round(duration || 0)} aria-valuenow={Math.round(pos)} aria-valuetext={`${secs(pos)} of ${secs(duration)}`} onKeyDown={(event) => {
     const audio = audioRef.current;
     const step = { ArrowRight: 5, ArrowUp: 5, ArrowLeft: -5, ArrowDown: -5, PageUp: 30, PageDown: -30 }[event.key];
-    if (!audio?.duration || (step === undefined && event.key !== 'Home' && event.key !== 'End')) return;
+    if (!audio?.src || !duration || (step === undefined && event.key !== 'Home' && event.key !== 'End')) return;
     event.preventDefault();
-    audio.currentTime = event.key === 'Home' ? 0 : event.key === 'End' ? Math.max(0, audio.duration - 1) : Math.max(0, Math.min(audio.duration, audio.currentTime + step));
+    seekTo(event.key === 'Home' ? 0 : event.key === 'End' ? Math.max(0, duration - 1) : Math.max(0, Math.min(duration, audio.currentTime + step)));
   }}><i id={full ? 'fsProgf' : 'progf'} style={{ width: `${duration ? Math.min(100, pos / duration * 100) : 0}%` }} /></div><span className="ptime" id={full ? 'fsTot' : 'tott'}>{secs(duration)}</span></div>;
 }
 
@@ -825,11 +832,11 @@ function App() {
       const choice = full?.choice;
       const warmedIndex = choice ? tracks.findIndex((t) => trackKey(t) === trackKey(choice)) : -1;
       if (key && warmedIndex >= 0) {
-        // A warm-up that failed is not a playlist that failed: forget the job
-        // and play, rather than letting its rejection escape into the caller.
-        const job = prefetchJobsRef.current.get(trackKey(choice));
-        const warmedOk = job ? await job.then((value) => value !== false, () => false) : true;
-        if (!warmedOk) prefetchJobsRef.current.delete(trackKey(choice));
+        // Do not wait for a warm-up: playing joins the same server job and
+        // can stream from it. A warm-up that failed is not a playlist that
+        // failed, so its job is only forgotten.
+        const forget = (value) => { if (value === false) prefetchJobsRef.current.delete(trackKey(choice)); };
+        prefetchJobsRef.current.get(trackKey(choice))?.then(forget, () => forget(false));
       }
       if (req !== requestRef.current || epoch !== playbackEpoch.current) return;
       const index = warmedIndex >= 0 ? warmedIndex : (shuffle ? Math.floor(Math.random() * tracks.length) : 0);
@@ -850,7 +857,7 @@ function App() {
   // while one is still downloading used to leave both poll loops writing the
   // same state, so the toast flipped between the two every 400ms.
   const downloadOwner = useRef(0);
-  const downloadId = useCallback(async (id, label = '', quiet = false) => {
+  const downloadId = useCallback(async (id, label = '', quiet = false, onStream = null) => {
     const token = quiet ? 0 : ++downloadOwner.current;
     const show = (state) => { if (!quiet && token === downloadOwner.current) setDownload(state); };
     show({ label, pct: 0, status: 'queued' });
@@ -863,10 +870,12 @@ function App() {
       while (true) {
         const status = await API(`/api/job?id=${encodeURIComponent(start.job)}`);
         if (status.error) throw new Error(status.error);
-        show({ label: label || status.label, pct: status.pct || 0, status: status.status });
+        const streaming = onStream && status.stream && onStream(status.stream);
+        if (streaming && !quiet && token === downloadOwner.current) { setBusy(false); setDownload(null); }
+        else show({ label: label || status.label, pct: status.pct || 0, status: status.status });
         if (status.status === 'done') return { file: status.file };
         if (status.status === 'error') throw new Error(status.error || 'Download failed');
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        await new Promise((resolve) => setTimeout(resolve, onStream && !streaming ? 150 : 400));
       }
     } finally {
       if (!quiet && token === downloadOwner.current) { setBusy(false); setDownload(null); }
@@ -891,8 +900,57 @@ function App() {
     if (audio) audio.volume = Math.max(0, Math.min(1, volumeRef.current * levelGain(loudRef.current, audio.currentTime)));
   }, []);
 
+  // The song playing from /api/stream while it downloads: {id, epoch, whole,
+  // file}. `file` is its library file once that exists.
+  const streamRef = useRef(null);
+  const liveStream = useCallback(() => {
+    const stream = streamRef.current;
+    return stream && stream.epoch === playbackEpoch.current && audioRef.current?.src.includes('/api/stream') ? stream : null;
+  }, []);
+  const startStream = useCallback((id, epoch) => {
+    const audio = audioRef.current;
+    if (!CAN_STREAM || !audio || epoch !== playbackEpoch.current) return false;
+    if (streamRef.current?.epoch === epoch && streamRef.current.id === id) return true;
+    streamRef.current = { id, epoch };
+    loudRef.current = GUESS_LOUD; applyVolume();
+    audio.src = streamUrl(id);
+    audio.play().catch(() => {});
+    return true;
+  }, [applyVolume]);
+  // Load `src` and carry on at `at`.
+  const reopen = useCallback((src, at, play = true) => {
+    const audio = audioRef.current;
+    const resume = () => {
+      audio.removeEventListener('loadedmetadata', resume);
+      if (!audio.src.endsWith(src)) return;
+      const to = typeof at === 'function' ? at() : at;
+      const jump = () => { if (to > 0) { try { audio.currentTime = to; } catch {} } };
+      jump();
+      // A jump made this early is sometimes dropped and the song starts over.
+      audio.addEventListener('playing', () => { if (audio.src.endsWith(src) && audio.currentTime < to - 3) jump(); }, { once: true });
+      if (play) audio.play().catch(() => {});
+    };
+    audio.addEventListener('loadedmetadata', resume);
+    audio.src = src;
+    audio.load();
+  }, []);
+  // Every seek goes through here. WebKitGTK plays a running download front to
+  // back and ignores jumps in it (though audio.seekable says otherwise), so the
+  // song is opened again at the new place, where seeking works.
+  const seekTo = useCallback((at) => {
+    const audio = audioRef.current;
+    if (!audio?.src) return;
+    const stream = liveStream();
+    if (!stream || (stream.whole && audio.readyState > 0)) { audio.currentTime = at; return; }
+    stream.at = at;
+    if (stream.whole) return;
+    const play = !audio.paused || audio.ended;
+    stream.whole = true;
+    reopen(stream.file ? `/lib/${encodeURIComponent(stream.file)}` : streamUrl(stream.id, true), () => stream.at, play);
+  }, [liveStream, reopen]);
+
   const playTrackRef = useRef(null);
-  const findCandidates = useCallback(async (track) => {
+  const findCandidates = useCallback(async (track, onStream = null) => {
     // The server chooses, downloads and compares the audio with Spotify's
     // preview (pick_song in serve_web.py). What it answers is already on disk.
     if (!track.source) {
@@ -908,8 +966,9 @@ function App() {
           if (/youtube is refusing/.test(status.error || '')) none = 'YouTube is refusing downloads right now. Try again later';
           if (/no upload matches/.test(status.error || '')) none = `No upload matches ${track.t || 'this song'}`;
           if (status.error || status.status === 'error') break;
-          if (mine()) setDownload({ label: track.t || '', pct: status.pct || 0, status: status.status });
-          await new Promise((resolve) => setTimeout(resolve, 400));
+          const streaming = onStream && status.stream && onStream(status.stream);
+          if (mine()) { setBusy(!streaming); setDownload(streaming ? null : { label: track.t || '', pct: status.pct || 0, status: status.status }); }
+          await new Promise((resolve) => setTimeout(resolve, onStream && !streaming ? 150 : 400));
         }
       } catch {} finally {
         if (mine()) { setBusy(false); setDownload(null); }
@@ -940,8 +999,33 @@ function App() {
     const candidate = candidates[candidateIndex];
     if (!candidate) { toast(`Could not find a matching source for ${track.t || 'track'}`); return; }
     try {
-      const result = await downloadId(candidate.id, track.t, false);
+      // Play meanwhile only what was already checked or clicked; the picks
+      // findCandidates returns are downloaded by now.
+      const early = candidateIndex === 0 && (cached || track.source === 'youtube') ? (id) => startStream(id, epoch) : null;
+      const result = await downloadId(candidate.id, track.t, false, early);
       if (epoch !== playbackEpoch.current) return;
+      const stream = streamRef.current;
+      if (stream?.epoch === epoch && stream.id === candidate.id) {
+        // Already playing. Leave it alone, only level it.
+        stream.file = result.file;
+        if (!cached) rememberId(cacheKey, candidate.id);
+        stream.ready?.();
+        const owner = loudToken.current = {};
+        loadLoudness(result.file).then((loud) => {
+          if (typeof loud?.lufs !== 'number') return;
+          let n = 0;
+          const glide = () => {
+            if (owner !== loudToken.current) return;
+            n += 1;
+            loudRef.current = n < 20 ? { lufs: GUESS_LOUD.lufs + (loud.lufs - GUESS_LOUD.lufs) * n / 20 } : loud;
+            applyVolume();
+            if (n < 20) setTimeout(glide, 100);
+          };
+          glide();
+        });
+        return;
+      }
+      streamRef.current = null;
       const expected = Number(track.ms) || 0;
       const pending = { trackKey: trackKey(track), candidates, index: candidateIndex, expected, cacheKey, cached, id: candidate.id, epoch };
       audio.dataset.pending = JSON.stringify(pending);
@@ -968,7 +1052,7 @@ function App() {
       }
       toast(error.message || `Could not fetch ${track.t || 'track'}`);
     }
-  }, [downloadId, rememberId, toast, applyVolume]);
+  }, [downloadId, rememberId, toast, applyVolume, startStream]);
 
   const playTrack = useCallback(async (track) => {
     if (!track) return;
@@ -979,6 +1063,8 @@ function App() {
     const audio = audioRef.current;
     if (!audio) return;
     audio.pause(); audio.removeAttribute('src'); audio.load();
+    streamRef.current = null;
+    delete audio.dataset.pending;
     loudToken.current = null; loudRef.current = null; applyVolume();
     if (track.source === 'youtube' || track.source === 'newgrounds' || track.source === 'soundcloud' || !track.source || track.source === 'local') {
       const key = trackKey(track);
@@ -994,7 +1080,7 @@ function App() {
           // deleted file, dead video, wrong duration - clears this cache and
           // re-enters playTrack, which falls through to findCandidates below.
           candidates = [{ source: 'youtube', id: cached, dur: 0 }];
-        } else candidates = await findCandidates(track);
+        } else candidates = await findCandidates(track, (id) => startStream(id, epoch));
         if (epoch !== playbackEpoch.current) return;
         if (!candidates.length) { toast(`No source found for ${track.t || 'track'}`); return; }
         const cachedIndex = cached ? candidates.findIndex((c) => c.id === cached) : -1;
@@ -1005,7 +1091,13 @@ function App() {
           orderedCandidates.unshift(cachedCandidate);
         } else if (cached && !track.source) orderedCandidates.unshift({ source: 'youtube', id: cached, dur: 0 });
         await startResolvedTrack(track, orderedCandidates, 0, key, !!cached, epoch);
-      } catch (error) { toast(error.message || 'Could not find a source'); }
+      } catch (error) {
+        if (epoch !== playbackEpoch.current) return;
+        // The check turned down what was playing meanwhile, and nothing else
+        // matched: silence beats another song under this title.
+        if (streamRef.current) { streamRef.current = null; audio.pause(); audio.removeAttribute('src'); audio.load(); }
+        toast(error.message || 'Could not find a source');
+      }
       return;
     }
     // No preview URL is passed: a saved one is signed and expires, so the
@@ -1019,7 +1111,7 @@ function App() {
       try { const r = await fetch(url); if (!r.ok) why = (await r.text()).trim(); } catch {}
       if (epoch === playbackEpoch.current) toast(why || 'Playback could not start');
     });
-  }, [findCandidates, startResolvedTrack, toast, applyVolume]);
+  }, [findCandidates, startResolvedTrack, toast, applyVolume, startStream]);
   playTrackRef.current = playTrack;
 
   const startQueue = useCallback((tracks, name = '', index = 0) => {
@@ -1185,7 +1277,7 @@ function App() {
     const audio = audioRef.current;
     const track = queue[currentIndex];
     const at = audio?.currentTime || 0;
-    const length = audio?.duration || (track?.ms || 0) / 1000;
+    const length = Number.isFinite(audio?.duration) && audio.duration || (track?.ms || 0) / 1000;
     if (!track) { next(); return; }
     if (length && at >= length * 0.9) { noteFinished(track); next(); return; }
     if (at >= SKIP_SECS) { streakRef.current = 0; next(); return; }
@@ -1254,10 +1346,10 @@ function App() {
     try { localStorage.setItem('kot_vol', String(value)); } catch {}
   }, []);
   const seekAt = useCallback((element, event) => {
-    if (!audioRef.current?.duration) return;
+    if (!audioRef.current?.src || !duration) return;
     const rect = element.getBoundingClientRect();
-    audioRef.current.currentTime = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) * audioRef.current.duration;
-  }, []);
+    seekTo(Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) * duration);
+  }, [duration, seekTo]);
 
   const prefetchTrack = useCallback((track) => {
     if (!track || (track.source && track.source !== 'youtube' && track.source !== 'newgrounds' && track.source !== 'soundcloud')) return Promise.resolve();
@@ -1469,15 +1561,24 @@ function App() {
       setQueue((q) => q.map((t, i) => i === currentIndex ? { ...t, ms: Math.round(actual * 1000) } : t));
     };
     const onEnded = () => {
-      if (repeat === 2) { audio.currentTime = 0; audio.play(); return; }
+      if (repeat === 2) { seekTo(0); audio.play().catch(() => {}); return; }
       noteFinished(queue[currentIndex]);
       next();
     };
-    const onError = () => { if (audio.currentSrc) toast('Audio source could not be played'); };
+    const onError = () => {
+      const stream = liveStream();
+      if (!stream) { if (audio.currentSrc) toast('Audio source could not be played'); return; }
+      // WebKitGTK now and then refuses a stream it plays a moment later, so
+      // open it once more. After that carry on from the library file.
+      const at = audio.currentTime || 0;
+      if (!at && !stream.again && !stream.whole) { stream.again = true; reopen(streamUrl(stream.id), 0); return; }
+      const fromFile = () => { if (liveStream() === stream) reopen(`/lib/${encodeURIComponent(stream.file)}`, at || stream.at || 0); };
+      if (stream.file) fromFile(); else stream.ready = fromFile;
+    };
     audio.addEventListener('play', onPlay); audio.addEventListener('pause', onPause);
     audio.addEventListener('loadedmetadata', onMeta); audio.addEventListener('ended', onEnded); audio.addEventListener('error', onError);
     return () => { audio.removeEventListener('play', onPlay); audio.removeEventListener('pause', onPause); audio.removeEventListener('loadedmetadata', onMeta); audio.removeEventListener('ended', onEnded); audio.removeEventListener('error', onError); };
-  }, [queue, currentIndex, repeat, next, noteFinished, playTrack, startResolvedTrack, shufflePos, shuffleOrder, rememberId]);
+  }, [queue, currentIndex, repeat, next, noteFinished, playTrack, startResolvedTrack, shufflePos, shuffleOrder, rememberId, seekTo, liveStream, reopen]);
 
   useEffect(() => {
     if (!currentTrack) return undefined;
@@ -1526,6 +1627,9 @@ function App() {
       if (softRetries < 1) {
         softRetries += 1;
         const pos = now;
+        const stream = liveStream();
+        if (stream?.file) { reopen(`/lib/${encodeURIComponent(stream.file)}`, pos); return; }
+        if (stream) return;     // still downloading: the bytes are just late
         const src = audio.currentSrc || audio.src;
         const resume = () => {
           audio.removeEventListener('loadedmetadata', resume);
@@ -1550,7 +1654,7 @@ function App() {
       toast('Playback stalled — try reloading');
     }, 2000);
     return () => clearInterval(timer);
-  }, [paused, currentTrack, toast]);
+  }, [paused, currentTrack, toast, liveStream, reopen]);
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
     try {
@@ -1986,7 +2090,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
     event.preventDefault();
     setVolumePercent(to);
   }}><i id={full ? 'fsVolFill' : 'volf'} style={{ width: `${(muted ? 0 : Math.sqrt(volume)) * 100}%` }} /></div></div>;
-  const progress = (full = false) => <SeekBar audioRef={audioRef} duration={duration} handlers={seekHandlers()} full={full} decor={narrow && !full} />;
+  const progress = (full = false) => <SeekBar audioRef={audioRef} duration={duration} seekTo={seekTo} handlers={seekHandlers()} full={full} decor={narrow && !full} />;
 
   return <>
     <a id="skip" className="skip" href="#main" onClick={(event) => { event.preventDefault(); document.getElementById('main')?.focus(); }}>Skip to content</a>{currentTrack && <a id="skip2" className="skip" href="#bar" onClick={(event) => { event.preventDefault(); document.getElementById('playb')?.focus(); }}>Skip to player</a>}<header id="top"><button id="libBtn" className={`top-lib${links.length ? '' : ' is-hidden'}`} onClick={toggleSide} data-tooltip={drawerOpen ? 'Close library' : 'Open library'} aria-label={drawerOpen ? 'Close library' : 'Open library'} aria-expanded={drawerOpen}><Icon name="library" size={20}/></button><button id="homeBtn" onClick={goHome} data-tooltip="Home" aria-label="Home"><Icon name="home"/></button><div id="searchwrap" className={query ? 'filled' : ''}><Icon name="search" size={20}/><input id="q" aria-label="Search" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && search()} placeholder={narrow ? 'Search' : 'What do you want to play?'}/><button id="qClear" onClick={() => { setQuery(''); document.querySelector('#q')?.focus(); }} data-tooltip="Clear search" aria-label="Clear search"><Icon name="close" size={16}/></button></div><button id="settingsBtn" onClick={() => setSettingsOpen(true)} data-tooltip="Settings" aria-label="Open settings"><Settings2 size={20} strokeWidth={1.8} aria-hidden="true"/></button>{updateState?.supported && <div id="upd" className={`${updateMessage ? 'on' : 'on icononly'}`}><span id="updtext">{updateMessage || (updateState.available ? `Kotassium ${updateState.latest} is available (${updateStepsText(updateState.version, updateState.latest)})${updateState.can_install === false ? ' — move it to Applications to update' : ''}` : '')}</span><button id="updbtn" className={updateState.available ? 'go' : ''} onClick={updateState.available ? startUpdate : checkUpdate} disabled={updateBusy} data-tooltip={updateState.available ? 'Restart & Update' : 'Check for updates'} aria-label={updateState.available ? 'Restart and install update' : 'Check for updates'}>{updateState.available ? <Download size={16} strokeWidth={2.2} aria-hidden="true"/> : <RefreshCw size={16} strokeWidth={2} className={updateBusy ? 'lucide-spin' : ''} aria-hidden="true"/>}</button>{updateState.available && <button id="updcheck" onClick={checkUpdate} disabled={updateBusy} data-tooltip="Check again" aria-label="Check for updates again"><RotateCw size={16} strokeWidth={1.9} aria-hidden="true"/></button>}</div>}</header>

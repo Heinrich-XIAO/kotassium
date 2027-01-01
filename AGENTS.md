@@ -229,6 +229,19 @@ exactly one of these lines as the message's last line:
 - Downloads are jobs: `/api/ytdl` returns `{"job": id}`, `/api/job?id=` is
   polled by the page. `ytdl(vid, progress=...)` streams yt-dlp output and is
   shared by the job runner. Don't turn it back into a blocking request.
+- **Songs play while they download.** yt-dlp writes `.yt_<id>.m4a`,
+  `/api/stream?id=` serves it as it grows, and `_finish_youtube` makes the mp3
+  afterwards (the raw file goes 30 minutes after its last read). A job's
+  `stream` is the id that can play already. `pick_song` announces one before
+  checking it only when `matching.trusted` says the catalogue entry is
+  near-certain; if the check then picks another upload, or none, the page
+  switches or stops. A request without `Range` must get neither a size nor
+  ranges (unless `whole=1`), or WebKitGTK waits for the whole file, and it
+  cannot jump in such a stream: seek with `seekTo()`, never by setting
+  `audio.currentTime`. `CAN_STREAM` is off in Safari's engine, which plays raw
+  YouTube m4a as crackle (`_remux_dash`). A whole video (`.mp4`, for songs
+  without an audio-only format) is never streamed. `YT_FAST` names the YouTube
+  client that needs no JavaScript puzzle; yt-dlp's default is the fallback.
 - The `title|artist` → track-id map is what keeps a song from being downloaded
   twice, so it lives next to the library (`webstate/trackids.json`,
   `GET`/`POST /api/trackids`) and is only mirrored into the page's
