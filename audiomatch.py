@@ -19,6 +19,10 @@ THRESHOLD = 0.40
 FPS = 20
 BANDS = 33
 MIN_BYTES = 5 * FPS * 4
+# A release can run a little faster or slower than every upload of it. At 1.2%
+# off the same recording scores 0.48 like a stranger; put right, 0.38. Other
+# songs stay above 0.47 at all of these speeds.
+SPEEDS = tuple(1 + k * 0.004 for k in (1, -1, 2, -2, 3, -3, 4, -4, 5, -5))
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
@@ -39,12 +43,15 @@ def spotify_preview(sid):
     return _get(m.group(1)) if m else None
 
 
-def fingerprint(ffmpeg, path, run):
+def fingerprint(ffmpeg, path, run, speed=1):
     """4 bytes per frame; b"" if ffmpeg cannot do it. `run(cmd, timeout,
-    **popen_args)` returns the exit code."""
+    **popen_args)` returns the exit code. `speed` plays the file faster or
+    slower first, pitch included."""
     width = BANDS * 2 + 2
     vf = ("showcqt=s=%dx2:fps=%d:bar_h=0:axis_h=0:sono_h=2:basefreq=200:"
           "endfreq=4000:count=1:csp=bt709,format=gray" % (width, FPS))
+    if speed != 1:
+        vf = "aresample=44100,asetrate=%d,aresample=11025,%s" % (round(44100 * speed), vf)
     with tempfile.TemporaryFile() as out:
         code = run([ffmpeg, "-v", "error", "-nostdin", "-i", path, "-vn", "-t", "10800",
                     "-ac", "1", "-ar", "11025", "-lavfi", vf, "-f", "rawvideo", "-"],

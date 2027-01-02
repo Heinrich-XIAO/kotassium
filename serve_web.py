@@ -1465,6 +1465,7 @@ _ytm_pause = 0.0        # YouTube Music refused us: leave it alone until then
 YTM_COOLDOWN = 600
 _searches = {}          # (lane, query) -> (time, rows)
 _refs = {}              # Spotify id -> (fingerprint, samples) of its preview
+_speed_refs = {}        # Spotify id -> its preview's fingerprint at each audiomatch.SPEEDS
 _fp_slots = threading.Semaphore(2)   # decoding is CPU work; leave playback some
 TRACKMETA = os.path.join(STATE, "trackmeta.json")   # song -> Spotify id, explicit, ms
 MATCHED = os.path.join(STATE, "matched.json")       # song -> id last checked, and how
@@ -1713,10 +1714,29 @@ def _preview_ref(sid):
         _refs[sid] = ref
     return _refs[sid]
 
+def _preview_speeds(sid):
+    """The preview's fingerprint at each of audiomatch.SPEEDS. Made only for a
+    song whose upload did not match at the normal speed."""
+    if sid not in _speed_refs:
+        refs, clip = [], audiomatch.spotify_preview(sid)
+        if clip:
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "preview.mp3")
+                with open(p, "wb") as f:
+                    f.write(clip)
+                with _fp_slots:
+                    refs = [(s, audiomatch.fingerprint(FFMPEG, p, run_proc, s))
+                            for s in audiomatch.SPEEDS]
+        if len(_speed_refs) > 200:
+            _speed_refs.clear()
+        _speed_refs[sid] = refs
+    return _speed_refs[sid]
+
 def verify_upload(vid, info):
     """Compare a downloaded file with Spotify's preview of the song. `match`
     None = cannot tell (no preview, or no ffmpeg on Android); `retry` = for a
-    reason that will pass."""
+    reason that will pass. `speed`: it matches once the preview is played that
+    much faster; there is no `mix` then, the waveforms cannot line up."""
     f = track_path(vid)
     if not f or not FFMPEG:
         return {"match": None}
@@ -1737,6 +1757,16 @@ def verify_upload(vid, info):
         with _fp_slots:
             part = audiomatch.samples(FFMPEG, f, run_proc, at - lead, len(clip) / audiomatch.RATE + 2)
         out["mix"] = audiomatch.same_mix(clip, part, lead)
+        return out
+    try:
+        tries = [(audiomatch.distance(r, full), s) for s, r in _preview_speeds(info["sid"])
+                 if len(r) >= audiomatch.MIN_BYTES]
+    except Exception as e:
+        print("[kotassium-web] preview speeds: %s" % str(e)[:160], flush=True)
+        return dict(out, retry=True)
+    d, speed = min(tries, default=(1.0, 1))
+    if d < audiomatch.THRESHOLD:
+        out.update(match=True, distance=round(d, 3), speed=round(speed, 3))
     return out
 
 def _first_queries(info):
@@ -1917,6 +1947,7 @@ def _pick_song(track, start, stop, patience, early=None):
         got = {"id": c["id"], "file": name, "score": c["score"], "q": q, "match": check["match"],
                "retry": bool(check.get("retry")), "distance": check.get("distance"),
                "mix": check.get("mix"), "solid": solid, "secs": check.get("secs"),
+               "speed": check.get("speed"),
                "upload": {k: c.get(k) for k in ("title", "artist", "album", "dur", "kind", "explicit")}}
         if c.get("source") == "elsewhere" and best and best["match"] and q <= best["q"]:
             return False    # a stranger's copy has to be the better one
@@ -1950,7 +1981,13 @@ def _pick_song(track, start, stop, patience, early=None):
                              and abs(best["secs"] - info["ms"] / 1000.0) > 3))
 
     def hurried():
-        return bool(patience and best and best["match"] and time.time() - began > patience)
+        if not (patience and best and best["match"]):
+            return False
+        # The right song at a slightly other speed: play it now. Whether a
+        # closer upload exists is for the background recheck to find out.
+        near = best["speed"] and not (info.get("ms") and best["secs"]
+                                      and abs(best["secs"] - info["ms"] / 1000.0) > 5)
+        return bool(near or time.time() - began > patience)
 
     done = sweep(cands, 5)
     done = done or settled()
@@ -2000,8 +2037,11 @@ def job_start_pick(track):
         return existing
     jid = job_new(label)
     _job_hook_fire()
+    tried = set()
 
     def fetch(vid):
+        tried.add(vid)
+        job_update(jid, tries=len(tried))
         for n in range(3):      # one-off 403s are common; a stand-in is worse
             try:
                 return ytdl(vid, lambda p: job_update(jid, pct=round(p, 1)))

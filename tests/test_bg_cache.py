@@ -145,6 +145,18 @@ class BgCacheTests(unittest.TestCase):
         serve_web.remember_pick("k", pick)
         self.assertEqual(serve_web._json_map(serve_web.MATCHED)["k"]["at"], 0)
 
+    def test_a_match_at_another_speed_plays_at_once_for_a_listener(self):
+        self.home()
+        serve_web.verify_upload = lambda vid, info: {"match": True, "distance": 0.38, "speed": 1.012, "secs": 123}
+        asked = []
+        fetch = lambda vid: asked.append(vid) or vid + ".mp3"
+        pick = serve_web.pick_song(self.tracks[0], fetch, patience=90)
+        self.assertEqual((len(asked), pick["sure"], pick["hurried"]), (1, False, True))
+        # Nobody waiting: every upload is heard, and then the answer stands.
+        asked.clear()
+        pick = serve_web.pick_song(self.tracks[0], fetch)
+        self.assertEqual((len(asked), pick["sure"]), (2, True))
+
     def test_ids_from_other_sites_lead_back_to_their_page(self):
         url = serve_web._elsewhere_url
         self.assertEqual(url("dailymotion-xlkx2"), "https://www.dailymotion.com/video/xlkx2")

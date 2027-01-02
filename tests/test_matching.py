@@ -95,11 +95,18 @@ class FingerprintTests(unittest.TestCase):
             full = make("full.mp3", *noise(1), "-b:a", "128k")
             other = make("other.mp3", *noise(2), "-b:a", "128k")
             clip = make("clip.mp3", "-ss", "12.34", "-t", "15", "-i", full, "-b:a", "96k")
+            slow = make("slow.mp3", "-i", clip, "-af", "asetrate=%d,aresample=44100" % round(44100 / 1.012))
             def wave(p, start=0.0, secs=None):
                 return audiomatch.samples(FFMPEG, p, run_cmd, start, secs)
             same = audiomatch.same_mix(wave(clip), wave(full, 11.34, 18), 1.0)
             wrong = audiomatch.same_mix(wave(clip), wave(other, 11.34, 18), 1.0)
-            fp = {p: audiomatch.fingerprint(FFMPEG, p, run_cmd) for p in (full, other, clip)}
+            fp = {p: audiomatch.fingerprint(FFMPEG, p, run_cmd) for p in (full, other, clip, slow)}
+            # Spotify's "Classical VIP" runs 1.2% slower than every upload
+            fixed = audiomatch.fingerprint(FFMPEG, slow, run_cmd, 1.012)
+        self.assertIn(1.012, audiomatch.SPEEDS)
+        self.assertGreater(audiomatch.distance(fp[slow], fp[full]), audiomatch.THRESHOLD)
+        self.assertLess(audiomatch.distance(fixed, fp[full]), audiomatch.THRESHOLD)
+        self.assertGreater(audiomatch.distance(fixed, fp[other]), audiomatch.THRESHOLD + 0.04)
         self.assertGreater(same, matching.SAME_MIX)
         self.assertLess(wrong, 0.5)
         self.assertGreater(len(fp[clip]), audiomatch.MIN_BYTES)

@@ -273,7 +273,10 @@ exactly one of these lines as the message's last line:
   `archiveorg-`). Those sites' titles are loose, so their files count only when
   the audio matches. DRM-protected streams are not a source. Rejected downloads
   are deleted, and a click settles for the best match after 90s and leaves the
-  rest to the background recheck. Only a
+  rest to the background recheck. Some
+  releases run about 1% off every upload ("Classical VIP" by Rukkus) and score
+  like strangers, so a miss is compared again at `audiomatch.SPEEDS`; such a
+  match has `speed` and no `mix`, and a waiting listener gets it at once. Only a
   confirmed pick is `sure` in `webstate/matched.json`; `bg_recheck_one` revisits
   the others, and every pairing saved by an older version, once the cache is
   full. Spotify ids and explicit flags live in `webstate/trackmeta.json`, never

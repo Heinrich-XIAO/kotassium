@@ -974,7 +974,7 @@ function App() {
           if (/no upload matches/.test(status.error || '')) none = `No upload matches ${track.t || 'this song'}`;
           if (status.error || status.status === 'error') break;
           const streaming = onStream && status.stream && onStream(status.stream);
-          if (mine()) { setBusy(!streaming); setDownload(streaming ? null : { label: track.t || '', pct: status.pct || 0, status: status.status }); }
+          if (mine()) { setBusy(!streaming); setDownload(streaming ? null : { label: track.t || '', pct: status.pct || 0, status: status.status, tries: status.tries || 1, pick: true }); }
           await new Promise((resolve) => setTimeout(resolve, onStream && !streaming ? 150 : 400));
         }
       } catch {} finally {
@@ -2154,7 +2154,7 @@ const linkCover = (link) => link?.cover || link?.tracks?.[0]?.cover;
       ...(download ? [{
         key: 'download', variant: download.status === 'done' ? 'success' : 'download', role: 'status',
         icon: download.status === 'done' ? <Icon name="check" size={18}/> : <Download size={18} strokeWidth={2} aria-hidden="true"/>,
-        body: <div className="toast-body"><div className="toast-title"><b>{download.status === 'done' ? 'Download ready' : download.status === 'queued' ? 'Starting download' : download.pct >= 100 ? 'Finishing…' : 'Downloading'}</b>{download.pct > 0 && download.pct < 100 && <small className="toast-percent">{Math.round(download.pct)}%</small>}</div><span>{download.label || 'Track'}</span></div>,
+        body: <div className="toast-body"><div className="toast-title"><b>{download.status === 'done' ? 'Download ready' : download.status === 'queued' ? 'Starting download' : download.tries > 1 ? 'Trying another upload' : download.pct >= 100 ? (download.pick ? 'Checking the song…' : 'Finishing…') : 'Downloading'}</b>{download.pct > 0 && download.pct < 100 && <small className="toast-percent">{Math.round(download.pct)}%</small>}</div><span>{download.label || 'Track'}</span></div>,
         footer: <div className={`toast-progress${download.pct > 0 && (download.pct < 100 || download.status === 'done') ? '' : ' waiting'}`} role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(download.pct)}><i style={{ width: `${download.pct}%` }}/></div>,
       }] : []),
     ]}/>
