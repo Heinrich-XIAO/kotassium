@@ -130,7 +130,7 @@ class ReactParityTests(unittest.TestCase):
         self.assertIn("event.key === 'Escape' && !busy", self.app)
 
     def test_fullscreen_tracks_live_playback_and_reference_ids_exist(self):
-        self.assertIn("background: currentTrack ? coverBackground(currentTrack.cover, currentTrack.t)", self.app)
+        self.assertIn("background: currentTrack ? coverBackground(trackCover(currentTrack), currentTrack.t)", self.app)
         self.assertIn('<b id="dfsTitle">{currentTrack?.t || \'Nothing playing\'}</b>', self.app)
         self.assertIn('<span id="dfsTopTitle">{playingPlaylist || \'Now playing\'}</span>', self.app)
         self.assertIn("if (!desktopPlayer && (window.innerWidth <= 820 || !currentTrack)) return", self.app)

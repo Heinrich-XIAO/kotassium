@@ -819,6 +819,21 @@ def follow(url):
 class RateLimited(RuntimeError):
     """YouTube refused us: a 429, or a bot check in place of results."""
 
+_YT_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+
+def _yt_thumb(v, vid=""):
+    """Pick the largest thumbnail URL from a YouTube renderer, falling back to
+    the 16:9 mqdefault URL (no 4:3 letterbox bars) when only a video id is known."""
+    thumbs = [t for t in (((v or {}).get("thumbnail") or {}).get("thumbnails") or [])
+              if isinstance(t, dict) and t.get("url")]
+    if thumbs:
+        thumbs.sort(key=lambda t: int(t.get("width") or 0))
+        url = str(thumbs[-1]["url"])
+        return "https:" + url if url.startswith("//") else url
+    if vid and _YT_ID.fullmatch(str(vid)):
+        return "https://i.ytimg.com/vi/%s/mqdefault.jpg" % vid
+    return ""
+
 def yt_search(q):
     """Scrape YouTube's public results page for video ids (no API key).
 
@@ -869,8 +884,10 @@ def yt_search(q):
                         orr = (v.get("ownerText") or {}).get("runs") or []
                         if orr and isinstance(orr[0], dict):
                             author = orr[0].get("text", "YouTube")
+                        vid = v.get("videoId")
                         out.append({"source": "youtube", "title": title, "artist": author,
-                                    "dur": dur, "id": v.get("videoId"), "full": True})
+                                    "dur": dur, "id": vid, "full": True,
+                                    "cover": _yt_thumb(v, vid)})
                 for x in o.values():
                     walk(x)
             elif isinstance(o, list):
@@ -1497,7 +1514,8 @@ def ytm_search(q):
         out.append({"source": "youtube", "kind": "song", "id": vid, "title": text[0],
                     "artist": parts[0].strip(), "album": parts[1] if len(parts) > 1 else "",
                     "dur": dur, "explicit": "MUSIC_EXPLICIT_BADGE" in json.dumps(v.get("badges") or ""),
-                    "full": True})
+                    "full": True,
+                    "cover": _yt_thumb((v.get("thumbnail") or {}).get("musicThumbnailRenderer"), vid)})
 
     def walk(o):
         if isinstance(o, dict):
@@ -3076,6 +3094,8 @@ def handle_post(path, params, raw, hdr):
                 key = playlist_sync.track_key(track)
                 state = mutate(lambda s: playlist_sync.op_remove(s, url, key, now))
             count = len(playlist_sync.visible_tracks(state, i))
+        if op == "add" and track.get("cover"):
+            threading.Thread(target=_warm_worker, args=([track["cover"]],), daemon=True).start()
         return 200, "application/json", json.dumps(
             {"ok": True, "count": count, "contains": op == "add"}).encode(), None, False
     if path == "/api/sync/hub":
@@ -3293,10 +3313,19 @@ def handle(path, params, hdr):
         result = dict(e)
         if result.get("cover"):
             result["cover"] = cover_local(result["cover"])
-        result["tracks"] = list(result.get("tracks") or [])
+        result["tracks"] = [dict(t) if isinstance(t, dict) else t for t in (result.get("tracks") or [])]
+        tids = None
         for t in result["tracks"]:
-            if isinstance(t, dict) and t.get("cover"):
+            if not isinstance(t, dict):
+                continue
+            if t.get("cover"):
                 t["cover"] = cover_local(t["cover"])
+            else:
+                if tids is None:
+                    tids = read_trackids()
+                vid = tids.get(f"{t.get('t') or ''}|{t.get('a') or ''}") or ""
+                if _YT_ID.fullmatch(vid):
+                    t["cover"] = cover_local("https://i.ytimg.com/vi/%s/mqdefault.jpg" % vid)
         return 200, "application/json", json.dumps(result).encode(), None, False
     if path == "/api/links/contains":
         # The playback bar's save button needs "which playlists hold this
